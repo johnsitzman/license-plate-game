@@ -8,7 +8,8 @@ dependencies, no build step.
 | --- | --- |
 | `index.html` | App shell and iOS meta tags |
 | `styles.css` | iOS-style design, light/dark mode, safe areas |
-| `app.js` | All logic: plate data, name matching, storage, sharing, QR codes, UI |
+| `app.js` | All logic: plate data, name matching, storage, sharing, QR codes, location, maps, recap, UI |
+| `mapdata.js` | Offline map: state/province outlines, lakes and ~1,000 cities, from Natural Earth (public domain) |
 | `sw.js` | Service worker: caches everything for offline use |
 | `manifest.webmanifest` | Install metadata (standalone display, icons) |
 | `icon*.png`, `apple-touch-icon.png`, `favicon-32.png` | App icons (SVG source plus PNG renders) |

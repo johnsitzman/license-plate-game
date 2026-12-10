@@ -15,8 +15,8 @@
    * 1. CORE
    * ===================================================================== */
 
-  const APP_VERSION = '1.1.0';
-  const SCHEMA_VERSION = 1;
+  const APP_VERSION = '1.2.0';
+  const SCHEMA_VERSION = 2;
   const STORAGE_KEY = 'plateSpotter.state';
   const MILESTONES = [10, 25, 50];
 
@@ -78,6 +78,28 @@
     ['QC', 'Québec', 'Canada', ['que', 'pq']],
   ];
 
+  // Fun facts shown on a plate's detail page: [nickname, capital].
+  const PLATE_INFO = {
+    AL: ['The Yellowhammer State', 'Montgomery'], AK: ['The Last Frontier', 'Juneau'], AZ: ['The Grand Canyon State', 'Phoenix'],
+    AR: ['The Natural State', 'Little Rock'], CA: ['The Golden State', 'Sacramento'], CO: ['The Centennial State', 'Denver'],
+    CT: ['The Constitution State', 'Hartford'], DE: ['The First State', 'Dover'], DC: ['The Nation’s Capital', 'Washington'],
+    FL: ['The Sunshine State', 'Tallahassee'], GA: ['The Peach State', 'Atlanta'], HI: ['The Aloha State', 'Honolulu'],
+    ID: ['The Gem State', 'Boise'], IL: ['The Prairie State', 'Springfield'], IN: ['The Hoosier State', 'Indianapolis'],
+    IA: ['The Hawkeye State', 'Des Moines'], KS: ['The Sunflower State', 'Topeka'], KY: ['The Bluegrass State', 'Frankfort'],
+    LA: ['The Pelican State', 'Baton Rouge'], ME: ['The Pine Tree State', 'Augusta'], MD: ['The Old Line State', 'Annapolis'],
+    MA: ['The Bay State', 'Boston'], MI: ['The Great Lakes State', 'Lansing'], MN: ['The North Star State', 'Saint Paul'],
+    MS: ['The Magnolia State', 'Jackson'], MO: ['The Show-Me State', 'Jefferson City'], MT: ['Big Sky Country', 'Helena'],
+    NE: ['The Cornhusker State', 'Lincoln'], NV: ['The Silver State', 'Carson City'], NH: ['The Granite State', 'Concord'],
+    NJ: ['The Garden State', 'Trenton'], NM: ['The Land of Enchantment', 'Santa Fe'], NY: ['The Empire State', 'Albany'],
+    NC: ['The Tar Heel State', 'Raleigh'], ND: ['The Peace Garden State', 'Bismarck'], OH: ['The Buckeye State', 'Columbus'],
+    OK: ['The Sooner State', 'Oklahoma City'], OR: ['The Beaver State', 'Salem'], PA: ['The Keystone State', 'Harrisburg'],
+    RI: ['The Ocean State', 'Providence'], SC: ['The Palmetto State', 'Columbia'], SD: ['Mount Rushmore State', 'Pierre'],
+    TN: ['The Volunteer State', 'Nashville'], TX: ['The Lone Star State', 'Austin'], UT: ['The Beehive State', 'Salt Lake City'],
+    VT: ['The Green Mountain State', 'Montpelier'], VA: ['Old Dominion', 'Richmond'], WA: ['The Evergreen State', 'Olympia'],
+    WV: ['The Mountain State', 'Charleston'], WI: ['America’s Dairyland', 'Madison'], WY: ['The Equality State', 'Cheyenne'],
+    ON: ['Yours to Discover', 'Toronto'], QC: ['Je me souviens', 'Québec City'],
+  };
+
   // Inputs that genuinely mean more than one plate.
   const AMBIGUOUS_ALIASES = {
     wash: ['WA', 'DC'],
@@ -108,6 +130,7 @@
       words: n.split(' ').filter((w) => w !== 'of'),
       // Multi-word aliases also take part in prefix matching ("washington d" → DC).
       prefixTerms: [n].concat(aliases.map(norm).filter((a) => a.includes(' '))),
+      nickname: PLATE_INFO[abbr][0], capital: PLATE_INFO[abbr][1],
     };
   });
   const TOTAL = PLATES.length;
@@ -279,25 +302,52 @@
 
   const isTs = (v) => typeof v === 'number' && isFinite(v) && v > 0 && v < 8.64e15;
   const clone = (o) => JSON.parse(JSON.stringify(o));
+  const MAX_TRACK = 20000;
 
-  function emptyGame() { return { name: '', startedAt: null, found: {} }; }
+  function newId(now) {
+    return Math.floor(now || Date.now()).toString(36) + Math.random().toString(36).slice(2, 7);
+  }
+
+  function emptyGame() {
+    return { id: '', name: '', createdAt: null, startedAt: null, endedAt: null, found: {}, locs: {}, notes: {}, track: [] };
+  }
 
   function defaultState() {
     return {
       schema: SCHEMA_VERSION,
       game: emptyGame(),
-      settings: { appearance: 'system', foundSort: 'alpha' },
-      ui: { foundCollapsed: false },
+      games: [],
+      settings: { appearance: 'system', foundSort: 'alpha', location: true, track: true, units: 'mi' },
+      ui: { foundCollapsed: false, locAsked: false, locGranted: false },
       restore: null,
     };
+  }
+
+  const isNum = (v) => typeof v === 'number' && isFinite(v);
+  const round = (v, d) => Math.round(v * 10 ** d) / 10 ** d;
+
+  /** A clean location object, or null. */
+  function sanitizeLoc(l) {
+    if (!l || typeof l !== 'object' || !isNum(l.lat) || !isNum(l.lon)) return null;
+    if (Math.abs(l.lat) > 90 || Math.abs(l.lon) > 180) return null;
+    const out = { lat: round(l.lat, 5), lon: round(l.lon, 5) };
+    if (isNum(l.acc) && l.acc >= 0) out.acc = Math.round(l.acc);
+    if (isNum(l.alt)) out.alt = Math.round(l.alt);
+    if (isNum(l.spd) && l.spd >= 0) out.spd = round(l.spd, 1);
+    if (isNum(l.hd) && l.hd >= 0 && l.hd <= 360) out.hd = Math.round(l.hd);
+    if (l.approx) out.approx = true;
+    return out;
   }
 
   /** Accepts anything; returns a valid game object, dropping what doesn't make sense. */
   function sanitizeGame(g) {
     const out = emptyGame();
     if (!g || typeof g !== 'object') return out;
+    if (typeof g.id === 'string' && /^[a-z0-9]{4,24}$/i.test(g.id)) out.id = g.id;
     if (typeof g.name === 'string') out.name = g.name.trim().slice(0, 60);
+    if (isTs(g.createdAt)) out.createdAt = g.createdAt;
     if (isTs(g.startedAt)) out.startedAt = g.startedAt;
+    if (isTs(g.endedAt)) out.endedAt = g.endedAt;
     if (Array.isArray(g.found)) {
       const now = Date.now();
       g.found.forEach((a) => { const k = String(a).toUpperCase(); if (PLATE_BY_ABBR[k]) out.found[k] = now; });
@@ -307,17 +357,52 @@
         if (PLATE_BY_ABBR[a] && isTs(v)) out.found[a] = v;
       }
     }
+    if (g.locs && typeof g.locs === 'object') {
+      for (const [a, l] of Object.entries(g.locs)) {
+        const c = out.found[a] && sanitizeLoc(l);
+        if (c) out.locs[a] = c;
+      }
+    }
+    if (g.notes && typeof g.notes === 'object') {
+      for (const [a, n] of Object.entries(g.notes)) {
+        if (!out.found[a] || !n || typeof n !== 'object') continue;
+        const by = typeof n.by === 'string' ? n.by.trim().slice(0, 30) : '';
+        const text = typeof n.text === 'string' ? n.text.trim().slice(0, 300) : '';
+        if (by || text) out.notes[a] = Object.assign(by ? { by } : {}, text ? { text } : {});
+      }
+    }
+    if (Array.isArray(g.track)) {
+      out.track = g.track.filter((p) => Array.isArray(p) && isTs(p[0]) && isNum(p[1]) && isNum(p[2]) &&
+        Math.abs(p[1]) <= 90 && Math.abs(p[2]) <= 180).map((p) => [p[0], round(p[1], 4), round(p[2], 4)]);
+      out.track.sort((a, b) => a[0] - b[0]);
+      if (out.track.length > MAX_TRACK) out.track = out.track.slice(-MAX_TRACK);
+    }
+    if (out.endedAt && out.startedAt && out.endedAt < out.startedAt) out.endedAt = null;
     return out;
   }
 
   function sanitizeState(s) {
     const d = defaultState();
-    if (!s || typeof s !== 'object') return d;
+    if (!s || typeof s !== 'object') { d.game.id = newId(); return d; }
     d.game = sanitizeGame(s.game);
+    if (Array.isArray(s.games)) d.games = s.games.slice(0, 500).map(sanitizeGame);
+    // Every game needs a unique id (older data has none).
+    const seen = new Set();
+    [d.game].concat(d.games).forEach((g) => {
+      if (!g.id || seen.has(g.id)) g.id = newId(g.createdAt || g.startedAt || Date.now());
+      seen.add(g.id);
+      if (!g.createdAt) g.createdAt = g.startedAt || null;
+    });
     const st = s.settings || {};
     if (['system', 'light', 'dark'].includes(st.appearance)) d.settings.appearance = st.appearance;
     if (['alpha', 'recent'].includes(st.foundSort)) d.settings.foundSort = st.foundSort;
-    d.ui.foundCollapsed = !!(s.ui && s.ui.foundCollapsed);
+    if (typeof st.location === 'boolean') d.settings.location = st.location;
+    if (typeof st.track === 'boolean') d.settings.track = st.track;
+    if (['mi', 'km'].includes(st.units)) d.settings.units = st.units;
+    const ui = s.ui || {};
+    d.ui.foundCollapsed = !!ui.foundCollapsed;
+    d.ui.locAsked = !!ui.locAsked;
+    d.ui.locGranted = !!ui.locGranted;
     if (s.restore && typeof s.restore === 'object' && s.restore.game) {
       d.restore = { game: sanitizeGame(s.restore.game), savedAt: isTs(s.restore.savedAt) ? s.restore.savedAt : Date.now() };
     }
@@ -332,12 +417,15 @@
       game: s.game || { name: s.name, startedAt: s.startedAt, found: s.found },
       settings: s.settings, ui: s.ui, restore: s.restore,
     }),
+    // 1 → 2: one game becomes the first of many; finds can carry a location.
+    1: (s) => Object.assign({}, s, { schema: 2, games: [] }),
   };
 
   function migrateState(raw) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('Saved data is not an object');
     let s = raw;
     let v = Number.isInteger(s.schema) && s.schema >= 0 ? s.schema : 0;
+    if (v > SCHEMA_VERSION) v = SCHEMA_VERSION; // newer data: keep what we understand
     while (v < SCHEMA_VERSION) {
       const step = MIGRATIONS[v];
       if (!step) throw new Error('No migration from schema ' + v);
@@ -350,19 +438,20 @@
   /** Never throws. status: 'new' | 'ok' | 'recovered' | 'unavailable'. */
   function loadState(storage) {
     let raw = null;
+    const fresh = () => { const d = defaultState(); d.game.id = newId(); return d; };
     try {
-      if (!storage) return { state: defaultState(), status: 'unavailable' };
+      if (!storage) return { state: fresh(), status: 'unavailable' };
       raw = storage.getItem(STORAGE_KEY);
     } catch (e) {
-      return { state: defaultState(), status: 'unavailable' };
+      return { state: fresh(), status: 'unavailable' };
     }
-    if (raw == null) return { state: defaultState(), status: 'new' };
+    if (raw == null) return { state: fresh(), status: 'new' };
     try {
       return { state: migrateState(JSON.parse(raw)), status: 'ok' };
     } catch (e) {
       // Keep the unreadable data aside instead of destroying it.
       try { storage.setItem(STORAGE_KEY + '.corrupt', String(raw)); } catch (_) { /* ignore */ }
-      return { state: defaultState(), status: 'recovered' };
+      return { state: fresh(), status: 'recovered' };
     }
   }
 
@@ -379,11 +468,15 @@
   const foundCount = (game) => Object.keys(game.found).length;
 
   /** Pure state transitions used by the UI (and the tests). */
-  function markFound(state, abbr, now) {
+  function markFound(state, abbr, now, loc) {
     if (!PLATE_BY_ABBR[abbr] || state.game.found[abbr]) return state;
     const next = clone(state);
     next.game.found[abbr] = now;
+    const l = sanitizeLoc(loc);
+    if (l) next.game.locs[abbr] = l;
     if (!next.game.startedAt) next.game.startedAt = now;
+    if (!next.game.createdAt) next.game.createdAt = now;
+    next.game.endedAt = null; // finding a plate re-opens a finished trip
     next.restore = null; // "restore last game" is only offered until a new plate is found
     return next;
   }
@@ -392,13 +485,24 @@
     if (!state.game.found[abbr]) return state;
     const next = clone(state);
     delete next.game.found[abbr];
+    delete next.game.locs[abbr];
+    delete next.game.notes[abbr];
+    return next;
+  }
+
+  /** Attaches a location to a find, only if that exact find still exists. */
+  function setFindLocation(state, abbr, ts, loc) {
+    const l = sanitizeLoc(loc);
+    if (!l || state.game.found[abbr] !== ts) return state;
+    const next = clone(state);
+    next.game.locs[abbr] = l;
     return next;
   }
 
   function applyReset(state, now) {
     const next = clone(state);
     if (foundCount(state.game) > 0) next.restore = { game: clone(state.game), savedAt: now };
-    next.game = { name: state.game.name, startedAt: null, found: {} };
+    next.game = Object.assign(emptyGame(), { id: state.game.id, name: state.game.name, createdAt: now });
     return next;
   }
 
@@ -406,32 +510,154 @@
     if (!state.restore) return state;
     const next = clone(state);
     next.game = sanitizeGame(state.restore.game);
+    if (!next.game.id) next.game.id = state.game.id;
     next.restore = null;
     return next;
   }
 
-  /** Combine two games: union of plates, keeping the earliest timestamp for each. */
+  /** Combine two games: union of plates, keeping the earliest timestamp (and its location) for each. */
   function mergeGames(a, b) {
     const out = sanitizeGame(a);
     const other = sanitizeGame(b);
     for (const [abbr, ts] of Object.entries(other.found)) {
-      out.found[abbr] = out.found[abbr] ? Math.min(out.found[abbr], ts) : ts;
+      if (!out.found[abbr] || ts < out.found[abbr]) {
+        out.found[abbr] = ts;
+        // The location belongs to whichever find is kept.
+        if (other.locs[abbr]) out.locs[abbr] = other.locs[abbr]; else delete out.locs[abbr];
+      } else if (ts === out.found[abbr] && !out.locs[abbr] && other.locs[abbr]) {
+        out.locs[abbr] = other.locs[abbr];
+      }
+      if (other.notes[abbr]) out.notes[abbr] = Object.assign({}, other.notes[abbr], out.notes[abbr] || {});
     }
     if (!out.name && other.name) out.name = other.name;
     const starts = [out.startedAt, other.startedAt].filter(isTs);
     out.startedAt = starts.length ? Math.min(...starts) : null;
+    const created = [out.createdAt, other.createdAt].filter(isTs);
+    out.createdAt = created.length ? Math.min(...created) : null;
+    if (other.track.length) {
+      const seen = new Set(out.track.map((p) => p[0]));
+      out.track = out.track.concat(other.track.filter((p) => !seen.has(p[0]))).sort((x, y) => x[0] - y[0]);
+      if (out.track.length > MAX_TRACK) out.track = out.track.slice(-MAX_TRACK);
+    }
     return out;
   }
 
+  /** mode: 'replace' | 'merge' | 'new' (keep the current game in My Games and play the incoming one). */
   function applyImport(state, incoming, mode, now) {
     const next = clone(state);
     if (mode === 'merge') {
       next.game = mergeGames(state.game, incoming);
+      next.game.id = state.game.id;
+    } else if (mode === 'new') {
+      if (hasProgress(state.game)) next.games.unshift(clone(state.game));
+      next.game = sanitizeGame(incoming);
+      next.game.id = newId(now);
+      next.game.createdAt = next.game.createdAt || now;
+      next.restore = null;
     } else {
       if (foundCount(state.game) > 0) next.restore = { game: clone(state.game), savedAt: now };
       next.game = sanitizeGame(incoming);
+      next.game.id = state.game.id;
     }
     return next;
+  }
+
+  /* ---------- Several games (My Games) ---------- */
+
+  const hasProgress = (g) => foundCount(g) > 0 || !!g.name || g.track.length > 0;
+  const lastActivity = (g) => Math.max(g.endedAt || 0, ...Object.values(g.found), g.createdAt || 0, g.startedAt || 0);
+
+  /** Every game, current first, then most recently played. */
+  function allGames(state) {
+    return [state.game].concat(state.games.slice().sort((a, b) => lastActivity(b) - lastActivity(a)));
+  }
+  const gameById = (state, id) => allGames(state).find((g) => g.id === id) || null;
+
+  /** Starts a new game; the current one is kept in My Games (unless it is still empty). */
+  function newGame(state, name, now) {
+    const next = clone(state);
+    if (hasProgress(state.game)) next.games.unshift(clone(state.game));
+    next.game = Object.assign(emptyGame(), { id: newId(now), name: String(name || '').trim().slice(0, 60), createdAt: now });
+    next.restore = null;
+    return next;
+  }
+
+  function switchGame(state, id) {
+    if (state.game.id === id) return state;
+    const idx = state.games.findIndex((g) => g.id === id);
+    if (idx < 0) return state;
+    const next = clone(state);
+    const [g] = next.games.splice(idx, 1);
+    if (hasProgress(state.game)) next.games.unshift(next.game);
+    next.game = g;
+    next.restore = null;
+    return next;
+  }
+
+  function deleteGame(state, id, now) {
+    const next = clone(state);
+    if (state.game.id === id) {
+      const rest = allGames(state).slice(1);
+      if (rest.length) {
+        next.game = clone(rest[0]);
+        next.games = next.games.filter((g) => g.id !== rest[0].id);
+      } else {
+        next.game = Object.assign(emptyGame(), { id: newId(now), createdAt: now });
+      }
+      next.restore = null;
+    } else {
+      next.games = next.games.filter((g) => g.id !== id);
+    }
+    return next;
+  }
+
+  function updateGame(state, id, fn) {
+    const next = clone(state);
+    const g = next.game.id === id ? next.game : next.games.find((x) => x.id === id);
+    if (g) fn(g);
+    return next;
+  }
+  const renameGame = (state, id, name) => updateGame(state, id, (g) => { g.name = String(name || '').trim().slice(0, 60); });
+  const finishGame = (state, id, now) => updateGame(state, id, (g) => { g.endedAt = now; });
+  const resumeGame = (state, id) => updateGame(state, id, (g) => { g.endedAt = null; });
+
+  /** Adds games from a backup: same id → merged, new id → added to My Games. */
+  function addGames(state, games) {
+    let next = clone(state);
+    let added = 0, merged = 0;
+    for (const raw of games) {
+      const g = sanitizeGame(raw);
+      if (!foundCount(g) && !g.name && !g.track.length) continue;
+      if (g.id && next.game.id === g.id) { next.game = Object.assign(mergeGames(next.game, g), { id: g.id }); merged++; continue; }
+      const i = g.id ? next.games.findIndex((x) => x.id === g.id) : -1;
+      if (i >= 0) { next.games[i] = Object.assign(mergeGames(next.games[i], g), { id: g.id }); merged++; continue; }
+      if (!g.id || next.game.id === g.id) g.id = newId();
+      g.createdAt = g.createdAt || g.startedAt || Date.now();
+      next.games.push(g);
+      added++;
+    }
+    return { state: next, added, merged };
+  }
+
+  /** Adds a GPS point to the current game's route if it's far enough from the last one. */
+  function addTrackPoint(state, t, lat, lon) {
+    const tr = state.game.track;
+    const last = tr[tr.length - 1];
+    if (last) {
+      const km = distanceKm(last[2], last[1], lon, lat);
+      if (km < 0.4 && t - last[0] < 600000) return false;
+      if (km < 0.05) return false;
+    }
+    tr.push([t, round(lat, 4), round(lon, 4)]);
+    if (tr.length > MAX_TRACK) state.game.track = tr.filter((p, i) => i % 2 === 0 || i > tr.length - 500);
+    return true;
+  }
+
+  function distanceKm(lon1, lat1, lon2, lat2) {
+    const R = Math.PI / 180;
+    const a = Math.sin(((lat2 - lat1) * R) / 2) ** 2 +
+      Math.cos(lat1 * R) * Math.cos(lat2 * R) * Math.sin(((lon2 - lon1) * R) / 2) ** 2;
+    return 2 * 6371 * Math.asin(Math.min(1, Math.sqrt(a)));
   }
 
   /* ---------- Share link codec ----------
@@ -480,12 +706,18 @@
     return out;
   }
 
+  // Format 2 adds where each plate was found, rounded to 0.01° (about 1 km).
+  // Links without locations stay format 1 so older copies of the app can still read them.
+  const LINK_FORMAT_LOC = 2;
+
   function encodeGame(game) {
     const g = sanitizeGame(game);
-    const bytes = [LINK_FORMAT];
-    const mask = new Array(MASK_BYTES).fill(0);
     const idx = [];
-    PLATES.forEach((p, i) => { if (g.found[p.abbr]) { mask[i >> 3] |= 1 << (i & 7); idx.push(i); } });
+    PLATES.forEach((p, i) => { if (g.found[p.abbr]) idx.push(i); });
+    const withLoc = idx.filter((i) => g.locs[PLATES[i].abbr]);
+    const bytes = [withLoc.length ? LINK_FORMAT_LOC : LINK_FORMAT];
+    const mask = new Array(MASK_BYTES).fill(0);
+    idx.forEach((i) => { mask[i >> 3] |= 1 << (i & 7); });
     bytes.push(...mask);
     const mins = idx.map((i) => Math.floor(g.found[PLATES[i].abbr] / 60000));
     const base = mins.length ? Math.min(...mins) : (g.startedAt ? Math.floor(g.startedAt / 60000) : 0);
@@ -495,13 +727,27 @@
     const nameBytes = new TextEncoder().encode(g.name);
     pushVarint(bytes, nameBytes.length);
     bytes.push(...nameBytes);
+    if (withLoc.length) {
+      const bits = new Array(Math.ceil(idx.length / 8)).fill(0);
+      idx.forEach((i, k) => { if (g.locs[PLATES[i].abbr]) bits[k >> 3] |= 1 << (k & 7); });
+      bytes.push(...bits);
+      let plat = 0, plon = 0;
+      withLoc.forEach((i) => {
+        const l = g.locs[PLATES[i].abbr];
+        const la = Math.round(l.lat * 100), lo = Math.round(l.lon * 100);
+        pushVarint(bytes, zig(la - plat));
+        pushVarint(bytes, zig(lo - plon));
+        plat = la; plon = lo;
+      });
+    }
     return b64urlEncode(Uint8Array.from(bytes));
   }
 
   function decodeGame(code) {
     const bytes = b64urlDecode(String(code || ''));
     if (bytes.length < 1 + MASK_BYTES) throw new Error('Link is too short');
-    if (bytes[0] !== LINK_FORMAT) throw new Error('Unsupported link version');
+    const fmt = bytes[0];
+    if (fmt !== LINK_FORMAT && fmt !== LINK_FORMAT_LOC) throw new Error('Unsupported link version');
     const pos = { i: 1 + MASK_BYTES };
     const idx = [];
     for (let i = 0; i < TOTAL; i++) if (bytes[1 + (i >> 3)] & (1 << (i & 7))) idx.push(i);
@@ -513,6 +759,20 @@
     const len = readVarint(bytes, pos);
     if (pos.i + len > bytes.length) throw new Error('Truncated name');
     game.name = new TextDecoder().decode(bytes.slice(pos.i, pos.i + len));
+    pos.i += len;
+    if (fmt === LINK_FORMAT_LOC) {
+      const nb = Math.ceil(idx.length / 8);
+      if (pos.i + nb > bytes.length) throw new Error('Truncated locations');
+      const bits = bytes.slice(pos.i, pos.i + nb);
+      pos.i += nb;
+      let plat = 0, plon = 0;
+      idx.forEach((i, k) => {
+        if (!(bits[k >> 3] & (1 << (k & 7)))) return;
+        plat += unzig(readVarint(bytes, pos));
+        plon += unzig(readVarint(bytes, pos));
+        game.locs[PLATES[i].abbr] = { lat: plat / 100, lon: plon / 100, approx: true };
+      });
+    }
     const clean = sanitizeGame(game);
     if (foundCount(clean) !== idx.length) throw new Error('Link has invalid dates');
     return clean;
@@ -525,22 +785,25 @@
     try { return decodeGame(m[1]); } catch (e) { return null; }
   }
 
-  /** Reads an exported backup file (or a pasted link). Throws on failure. */
-  function parseBackupText(text) {
+  /** Reads an exported backup file (or a pasted link). Throws on failure. Returns { game, games }. */
+  function parseBackup(text) {
     const str = String(text || '').trim();
     if (!str) throw new Error('The file is empty.');
+    const notOurs = "This doesn't look like a License Plate Game backup.";
     if (str[0] !== '{') {
       const g = parseGameLink(str);
-      if (g) return g;
-      throw new Error("This doesn't look like a License Plate Game backup.");
+      if (g) return { game: g, games: [] };
+      throw new Error(notOurs);
     }
     let data;
     try { data = JSON.parse(str); } catch (e) { throw new Error("This backup file is damaged and can't be read."); }
-    if (!data || typeof data !== 'object') throw new Error("This doesn't look like a License Plate Game backup.");
+    if (!data || typeof data !== 'object') throw new Error(notOurs);
     const g = data.game || (data.found ? data : null);
-    if (!g || typeof g !== 'object' || !g.found) throw new Error("This doesn't look like a License Plate Game backup.");
-    return sanitizeGame(g);
+    if (!g || typeof g !== 'object' || !g.found) throw new Error(notOurs);
+    const games = Array.isArray(data.games) ? data.games.filter((x) => x && typeof x === 'object').map(sanitizeGame) : [];
+    return { game: sanitizeGame(g), games };
   }
+  const parseBackupText = (text) => parseBackup(text).game;
 
   function makeBackup(state, now) {
     return {
@@ -548,6 +811,7 @@
       schema: SCHEMA_VERSION,
       exportedAt: new Date(now).toISOString(),
       game: clone(state.game),
+      games: clone(state.games),
     };
   }
 
@@ -603,6 +867,296 @@
     if (d) return plural(d, 'day') + (h ? ', ' + plural(h, 'hr').replace('hrs', 'hr') : '');
     if (h) return h + ' hr' + (m ? ' ' + m + ' min' : '');
     return m + ' min';
+  }
+
+  /* ---------- Geography (offline map, places, distances) ---------- */
+  const Geo = (function () {
+    const D2R = Math.PI / 180;
+
+    function decodeLine(str) {
+      const pts = [];
+      let i = 0, lat = 0, lon = 0;
+      const next = () => {
+        let res = 0, shift = 0, b;
+        do { b = str.charCodeAt(i++) - 63; res |= (b & 0x1f) << shift; shift += 5; } while (b >= 0x20);
+        return res & 1 ? ~(res >> 1) : res >> 1;
+      };
+      while (i < str.length) { lat += next(); lon += next(); pts.push([lon / 100, lat / 100]); }
+      return pts;
+    }
+
+    function albers(lon0, lat0, p1, p2) {
+      const s1 = Math.sin(p1 * D2R), s2 = Math.sin(p2 * D2R);
+      const n = (s1 + s2) / 2;
+      const C = Math.cos(p1 * D2R) ** 2 + 2 * n * s1;
+      const rho0 = Math.sqrt(C - 2 * n * Math.sin(lat0 * D2R)) / n;
+      return (lon, lat) => {
+        const th = n * (lon - lon0) * D2R;
+        const rho = Math.sqrt(Math.max(0, C - 2 * n * Math.sin(lat * D2R))) / n;
+        return [rho * Math.sin(th), -(rho0 - rho * Math.cos(th))];
+      };
+    }
+
+    // Like a classic US map: lower 48 + Canada in one projection, Alaska and Hawaii as insets.
+    const K = 1000;
+    const pMain = albers(-96, 38.7, 29.5, 45.5);
+    const pAK = albers(-154, 58.5, 55, 65);
+    const pHI = albers(-157, 19.9, 8, 18);
+    const INSET_AK = { x: -0.307 * K, y: 0.201 * K, k: 0.35 * K };
+    const INSET_HI = { x: -0.205 * K, y: 0.212 * K, k: K };
+    const projMain = (lon, lat) => { const [x, y] = pMain(lon, lat); return [x * K, y * K]; };
+    const projAK = (lon, lat) => { const [x, y] = pAK(lon, lat); return [INSET_AK.x + x * INSET_AK.k, INSET_AK.y + y * INSET_AK.k]; };
+    const projHI = (lon, lat) => { const [x, y] = pHI(lon, lat); return [INSET_HI.x + x * INSET_HI.k, INSET_HI.y + y * INSET_HI.k]; };
+
+    let data = null, regions = [], byCode = {}, lakes = [], cities = [];
+
+    function ringBox(r) {
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (const [x, y] of r) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+      return [x0, y0, x1, y1];
+    }
+
+    function load(d) {
+      d = d || root.PLATE_MAP_DATA;
+      if (data || !d) return !!data;
+      data = d;
+      regions = d.regions.map((r) => {
+        const rings = r.r.map(decodeLine);
+        const proj = r.c === 'AK' ? projAK : r.c === 'HI' ? projHI : projMain;
+        return { code: r.c, name: r.n, kind: r.k, rings, boxes: rings.map(ringBox), proj };
+      });
+      regions.forEach((r) => { byCode[r.code] = r; });
+      lakes = d.lakes.map(decodeLine);
+      cities = d.cities.map(([name, region, lon, lat, rank]) => ({ name, region, lon, lat, rank }));
+      return true;
+    }
+
+    function inRing(lon, lat, ring) {
+      let inside = false;
+      for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+        const [xi, yi] = ring[i], [xj, yj] = ring[j];
+        if ((yi > lat) !== (yj > lat) && lon < ((xj - xi) * (lat - yi)) / (yj - yi) + xi) inside = !inside;
+      }
+      return inside;
+    }
+
+    /** Which state/province a point is in (US + Canada), or null. */
+    function regionAt(lon, lat) {
+      for (const r of regions) {
+        if (r.kind === 'MX') continue;
+        let inside = false;
+        r.rings.forEach((ring, i) => {
+          const b = r.boxes[i];
+          if (lon >= b[0] && lon <= b[2] && lat >= b[1] && lat <= b[3] && inRing(lon, lat, ring)) inside = !inside;
+        });
+        if (inside) return r.code;
+      }
+      return null;
+    }
+
+    /** Like regionAt, but a point just off the coast (or on a simplified border) still counts. */
+    const nearCache = new Map();
+    function regionNear(lon, lat) {
+      if (!load()) return null;
+      const key = lon.toFixed(3) + ',' + lat.toFixed(3);
+      if (nearCache.has(key)) return nearCache.get(key);
+      let code = regionAt(lon, lat);
+      if (!code) {
+        const cl = Math.cos(lat * D2R);
+        let best = 0.3 ** 2; // about 30 km
+        for (const r of regions) {
+          if (r.kind === 'MX') continue;
+          r.rings.forEach((ring, i) => {
+            const b = r.boxes[i];
+            if (lon < b[0] - 0.5 || lon > b[2] + 0.5 || lat < b[1] - 0.5 || lat > b[3] + 0.5) return;
+            for (const [x, y] of ring) {
+              const d = ((x - lon) * cl) ** 2 + (y - lat) ** 2;
+              if (d < best) { best = d; code = r.code; }
+            }
+          });
+        }
+      }
+      if (nearCache.size > 5000) nearCache.clear();
+      nearCache.set(key, code);
+      return code;
+    }
+
+
+    function nearestCity(lon, lat) {
+      if (!load()) return null;
+      let best = null, bestD = Infinity;
+      for (const c of cities) {
+        const d = distanceKm(lon, lat, c.lon, c.lat);
+        // Prefer bigger places a little, so "near Atlanta" wins over a tiny town 3 km closer.
+        const score = d + c.rank * 1.5;
+        if (score < bestD) { bestD = score; best = Object.assign({ km: d }, c); }
+      }
+      return best;
+    }
+
+    /** Projects lon/lat to map units, using the Alaska/Hawaii insets where needed. */
+    function project(lon, lat) {
+      if (lat > 51 && lon < -129.5 && (lon < -141 || regionNear(lon, lat) === 'AK')) return projAK(lon, lat);
+      if (lat > 18 && lat < 23 && lon > -161 && lon < -154) return projHI(lon, lat);
+      return projMain(lon, lat);
+    }
+
+    function pathFor(code) {
+      const r = byCode[code];
+      if (!r) return '';
+      return r.rings.map((ring) => 'M' + ring.map(([lon, lat]) => r.proj(lon, lat).map((v) => v.toFixed(1)).join(' ')).join('L') + 'Z').join('');
+    }
+    function lakePaths() {
+      return lakes.map((ring) => 'M' + ring.map(([lon, lat]) => projMain(lon, lat).map((v) => v.toFixed(1)).join(' ')).join('L') + 'Z');
+    }
+
+    /** Bounding box of a region in map units. */
+    function boxOf(code) {
+      const r = byCode[code];
+      if (!r) return null;
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      r.rings.forEach((ring) => ring.forEach(([lon, lat]) => {
+        const [x, y] = r.proj(lon, lat);
+        if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+      }));
+      return [x0, y0, x1, y1];
+    }
+
+    return {
+      boxOf,
+      load, ready: () => load(), regionAt, regionNear, projMain, distanceKm, nearestCity, project, pathFor, lakePaths,
+      regions: () => regions, cities: () => cities,
+      centroid: (code) => (load() && data.centroids[code]) || null,
+      regionName: (code) => (byCode[code] ? byCode[code].name : code),
+      insets: () => ({ ak: INSET_AK, hi: INSET_HI }),
+    };
+  })();
+
+  /* ---------- Trip recap (pure: used by the map, detail pages and recap) ---------- */
+
+  const dayKey = (ts) => { const d = new Date(ts); return d.getFullYear() + '-' + (d.getMonth() + 1) + '-' + d.getDate(); };
+  const startOfDay = (ts) => { const d = new Date(ts); d.setHours(0, 0, 0, 0); return d.getTime(); };
+
+  /** Every find in order, with everything worth showing about it. */
+  function describeFinds(game) {
+    const list = Object.entries(game.found).sort((a, b) => a[1] - b[1] || a[0].localeCompare(b[0]));
+    const start = list.length ? Math.min(list[0][1], game.startedAt || Infinity) : game.startedAt;
+    let prev = null;
+    return list.map(([abbr, ts], i) => {
+      const loc = game.locs[abbr] || null;
+      const item = {
+        abbr, ts, n: i + 1, loc,
+        prev: prev ? prev.abbr : null,
+        gapMs: prev ? ts - prev.ts : null,
+        day: start ? Math.round((startOfDay(ts) - startOfDay(start)) / 864e5) + 1 : 1,
+        note: game.notes[abbr] || null,
+        where: null, near: null, homeKm: null, inHome: false,
+      };
+      if (loc && Geo.ready()) {
+        item.where = Geo.regionNear(loc.lon, loc.lat);
+        item.near = Geo.nearestCity(loc.lon, loc.lat);
+        item.inHome = item.where === abbr;
+        const c = Geo.centroid(abbr);
+        if (c) item.homeKm = item.inHome ? 0 : distanceKm(c[0], c[1], loc.lon, loc.lat);
+      }
+      prev = item;
+      return item;
+    });
+  }
+
+  /** The route: recorded GPS points plus each find's location, in time order, with glitches dropped. */
+  function routePoints(game) {
+    const pts = game.track.map((p) => ({ t: p[0], lat: p[1], lon: p[2] }));
+    for (const [a, l] of Object.entries(game.locs)) if (!l.approx || !game.track.length) pts.push({ t: game.found[a], lat: l.lat, lon: l.lon, abbr: a });
+    pts.sort((x, y) => x.t - y.t);
+    return pts;
+  }
+
+  function routeDistanceKm(pts) {
+    let km = 0;
+    for (let i = 1; i < pts.length; i++) {
+      const d = distanceKm(pts[i - 1].lon, pts[i - 1].lat, pts[i].lon, pts[i].lat);
+      const h = Math.max(1 / 60, (pts[i].t - pts[i - 1].t) / 36e5);
+      if (d > 5 && d / h > 250) continue; // a jump faster than any car: GPS glitch or a merged game
+      km += d;
+    }
+    return km;
+  }
+
+  function computeRecap(game, now) {
+    const finds = describeFinds(game);
+    const n = finds.length;
+    const first = finds[0] || null, last = finds[n - 1] || null;
+    const start = [game.startedAt, first && first.ts].filter(isTs);
+    const startedAt = start.length ? Math.min(...start) : null;
+    const endedAt = game.endedAt || null;
+    const pts = routePoints(game);
+    // A finished trip ends when it was finished; one in progress, at its latest find or GPS point.
+    const lastSeen = Math.max(last ? last.ts : 0, pts.length ? pts[pts.length - 1].t : 0);
+    const end = endedAt || lastSeen || now;
+    void now;
+
+    const regions = new Set();
+    if (Geo.ready()) {
+      let lastKey = '';
+      pts.forEach((p) => {
+        const key = p.lat.toFixed(2) + ',' + p.lon.toFixed(2);
+        if (key === lastKey) return;
+        lastKey = key;
+        const r = Geo.regionNear(p.lon, p.lat);
+        if (r) regions.add(r);
+      });
+    }
+
+    const byDay = new Map();
+    finds.forEach((f) => byDay.set(dayKey(f.ts), (byDay.get(dayKey(f.ts)) || []).concat(f)));
+    let bestDay = null;
+    byDay.forEach((list) => { if (!bestDay || list.length > bestDay.count) bestDay = { ts: list[0].ts, count: list.length }; });
+
+    let fastest = null, longest = null;
+    finds.forEach((f) => {
+      if (f.gapMs == null) return;
+      if (!fastest || f.gapMs < fastest.ms) fastest = { a: f.prev, b: f.abbr, ms: f.gapMs };
+      if (!longest || f.gapMs > longest.ms) longest = { a: f.prev, b: f.abbr, ms: f.gapMs };
+    });
+
+    const located = finds.filter((f) => f.homeKm != null);
+    const farthest = located.reduce((m, f) => (!m || f.homeKm > m.homeKm ? f : m), null);
+    const hours = new Array(24).fill(0);
+    finds.forEach((f) => { hours[new Date(f.ts).getHours()]++; });
+    const busiestHour = n ? hours.indexOf(Math.max(...hours)) : null;
+    const spotters = {};
+    finds.forEach((f) => { if (f.note && f.note.by) { const k = f.note.by; spotters[k] = (spotters[k] || 0) + 1; } });
+
+    return {
+      finds, found: n, total: TOTAL, percent: Math.round((n / TOTAL) * 100),
+      complete: n === TOTAL, finished: !!endedAt,
+      startedAt, endedAt, durationMs: startedAt ? Math.max(0, end - startedAt) : null,
+      days: startedAt ? Math.round((startOfDay(end) - startOfDay(startedAt)) / 864e5) + 1 : 0,
+      distanceKm: routeDistanceKm(pts), route: pts,
+      regions: [...regions].sort((a, b) => (PLATE_BY_ABBR[a] ? PLATE_BY_ABBR[a].name : a).localeCompare(PLATE_BY_ABBR[b] ? PLATE_BY_ABBR[b].name : b)),
+      bestDay, fastest, longest, farthest,
+      homeFinds: finds.filter((f) => f.inHome).length,
+      located: finds.filter((f) => f.loc).length,
+      canada: finds.filter((f) => PLATE_BY_ABBR[f.abbr].country === 'Canada').length,
+      busiestHour, busiestCount: busiestHour == null ? 0 : hours[busiestHour],
+      spotters: Object.entries(spotters).map(([name, count]) => ({ name, count })).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name)),
+      first, last,
+    };
+  }
+
+  function formatDistance(km, units) {
+    if (km == null) return '—';
+    const v = units === 'km' ? km : km * 0.621371;
+    const u = units === 'km' ? ' km' : ' mi';
+    if (v < 10) return (Math.round(v * 10) / 10) + u;
+    return Math.round(v).toLocaleString('en-US') + u;
+  }
+
+  function formatHourRange(h) {
+    const ap = (x) => (x % 24 < 12 ? ' AM' : ' PM');
+    const n = (x) => (x % 12 || 12);
+    return ap(h) === ap(h + 1) ? n(h) + '–' + n(h + 1) + ap(h) : n(h) + ap(h) + '–' + n(h + 1) + ap(h + 1);
   }
 
   /* ---------- QR code generator (byte mode, versions 1–40) ----------
@@ -1359,6 +1913,8 @@
     foundCount, markFound, markNotFound, applyReset, applyRestore, mergeGames, applyImport,
     encodeGame, decodeGame, parseGameLink, parseBackupText, makeBackup,
     computeStats, formatFoundTime, formatDuration,
+    newId, sanitizeLoc, setFindLocation, allGames, gameById, newGame, switchGame, deleteGame, renameGame, finishGame, resumeGame,
+    addGames, addTrackPoint, distanceKm, parseBackup, describeFinds, computeRecap, routeDistanceKm, formatDistance, formatHourRange, Geo,
     qrEncode: QR.encode, qrSvg: QR.toSvg, qrDecodeImage: QR.decodeImage, qrDecodeMatrix: QR.decodeMatrix, qrHomography: QR.homography,
   };
   root.PlateCore = Core;
@@ -1390,6 +1946,15 @@
     trash: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4.5h6V7M6.5 7l1 13h9l1-13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
     star: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9z" fill="currentColor"/></svg>',
     scan: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8.5V6a2 2 0 012-2h2.5M15.5 4H18a2 2 0 012 2v2.5M20 15.5V18a2 2 0 01-2 2h-2.5M8.5 20H6a2 2 0 01-2-2v-2.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M8 8h3v3H8zM13 13h3v3h-3zM13 8h3v3h-3zM8 13h3v3H8z" fill="currentColor"/></svg>',
+    map: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 6.5l5.5-2 6 2 5.5-2v13l-5.5 2-6-2-5.5 2z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M9 4.5v13M15 6.5v13" stroke="currentColor" stroke-width="2"/></svg>',
+    close: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>',
+    chevronLeft: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+    plus: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/></svg>',
+    play: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5z" fill="currentColor"/></svg>',
+    trophy: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4h10v5a5 5 0 01-10 0zM7 6H4v1.5A3.5 3.5 0 007.5 11M17 6h3v1.5a3.5 3.5 0 01-3.5 3.5M12 14v3M8 20h8M9.5 17h5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+    flag: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 21V4M5 4h12l-2.5 4L17 12H5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+    games: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.6" fill="none" stroke="currentColor" stroke-width="2"/><rect x="13" y="4" width="7" height="7" rx="1.6" fill="none" stroke="currentColor" stroke-width="2"/><rect x="4" y="13" width="7" height="7" rx="1.6" fill="none" stroke="currentColor" stroke-width="2"/><rect x="13" y="13" width="7" height="7" rx="1.6" fill="none" stroke="currentColor" stroke-width="2"/></svg>',
+    pin: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21s-6.5-6.2-6.5-11a6.5 6.5 0 0113 0c0 4.8-6.5 11-6.5 11z" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="10" r="2.3" fill="currentColor"/></svg>',
     info: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 11v6M12 7.5v.5" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>',
   };
 
@@ -1698,7 +2263,8 @@
             '<span class="row-sub"></span>' +
           '</span>' +
           '<span class="check" aria-hidden="true">' + ICON.check + '</span>' +
-        '</button>';
+        '</button>' +
+        '<button type="button" class="row-info" aria-label="Details for ' + esc(p.name) + '">' + ICON.info + '</button>';
       rowEls.set(p.abbr, li);
     }
     return li;
@@ -1709,11 +2275,13 @@
     li.classList.toggle('found', found);
     const btn = li.firstElementChild;
     btn.setAttribute('aria-pressed', String(found));
-    const when = found ? formatFoundTime(ts, now) : '';
+    const loc = found && state.game.locs[p.abbr];
+    const when = found ? formatFoundTime(ts, now) + (loc ? ' · ' + placeLabel(loc, true) : '') : '';
     btn.setAttribute('aria-label', p.name + ', ' + p.abbr + (found ? ', found ' + when + '. Tap to move back to Still Looking.' : ', not found yet. Tap to mark found.'));
     const sub = li.querySelector('.row-sub');
     if (sub.textContent !== when) sub.textContent = when;
     sub.hidden = !found;
+    li.querySelector('.row-info').hidden = !found;
   }
 
   function measure() {
@@ -1792,6 +2360,7 @@
     $('foundSection').hidden = filtering && foundRows.length === 0 && looking.length > 0;
 
     renderHeader(n);
+    renderBanner();
     playFlip(first, opts.moved);
   }
 
@@ -1821,6 +2390,20 @@
   }
   root.addEventListener('resize', () => fitTitle());
 
+  function renderBanner() {
+    const b = $('tripBanner');
+    const g = state.game;
+    b.hidden = !g.endedAt;
+    if (g.endedAt) $('tripBannerText').textContent = 'Trip finished ' + formatFoundTime(g.endedAt, Date.now()) + ' with ' + foundCount(g) + ' of ' + TOTAL + '.';
+  }
+  $('tripBanner').addEventListener('click', (e) => {
+    const a = e.target.closest('[data-banner]');
+    if (!a) return;
+    if (a.dataset.banner === 'recap') Sheet.open(recapPage(state.game.id));
+    if (a.dataset.banner === 'resume') { state = resumeGame(state, state.game.id); commit(); toast({ text: 'Trip resumed', icon: 'check' }); }
+    if (a.dataset.banner === 'new') newGameFlow();
+  });
+
   function renderHeader(n) {
     const title = state.game.name || 'The License Plate Game';
     const lt = $('largeTitle');
@@ -1846,17 +2429,20 @@
 
   /* ---------- Finding / un-finding ---------- */
 
-  const snapshot = () => clone({ game: state.game, restore: state.restore });
-  const restoreSnap = (s) => { state.game = s.game; state.restore = s.restore; };
+  const snapshot = () => clone({ game: state.game, games: state.games, restore: state.restore });
+  const restoreSnap = (s) => { state.game = s.game; state.games = s.games; state.restore = s.restore; };
 
   function findPlate(abbr) {
     const p = PLATE_BY_ABBR[abbr];
     if (state.game.found[abbr]) return false;
     const before = snapshot();
     const prev = foundCount(state.game);
-    state = markFound(state, abbr, Date.now());
+    const now = Date.now();
+    const wasEnded = !!state.game.endedAt;
+    state = markFound(state, abbr, now, Loc.forFind(abbr, now));
     commit({ animate: true, moved: abbr });
     requestPersist();
+    if (wasEnded) toast({ text: 'Trip resumed', duration: 2500 });
     toast({
       text: 'Found ' + p.name, icon: 'check', duration: 5000,
       action: { label: 'Undo', undo: true, fn: () => { restoreSnap(before); commit({ animate: true, moved: abbr }); } },
@@ -1886,8 +2472,8 @@
         showAlert({
           title: 'You found all 53!',
           message: 'Every state, DC, Ontario and Québec' + (s.runningMs >= 60000 ? ' in ' + formatDuration(s.runningMs) : '') + '. What a road trip!',
-          buttons: [{ label: 'Hooray!', style: 'cancel' }],
-        });
+          buttons: [{ label: 'Hooray!', style: 'cancel', value: false }, { label: 'See Trip Recap', style: 'preferred', value: true }],
+        }).then((r) => { if (r.value) Sheet.open(recapPage(state.game.id)); });
       }, 450);
     }
   }
@@ -1896,6 +2482,7 @@
     const li = e.target.closest('.row-item');
     if (!li) return;
     const abbr = li.dataset.abbr;
+    if (e.target.closest('.row-info')) { hidePanel(); openDetail(state.game.id, abbr); return; }
     if (state.game.found[abbr]) unfindPlate(abbr); else findPlate(abbr);
   }
   lookingList.addEventListener('click', onListClick);
@@ -2216,15 +2803,29 @@
     const file = fileInput.files && fileInput.files[0];
     fileInput.value = '';
     if (!file) return;
-    let game;
+    let backup;
     try {
-      if (file.size > 1e6) throw new Error('That file is too large to be a backup.');
-      game = parseBackupText(await file.text());
+      if (file.size > 2e7) throw new Error('That file is too large to be a backup.');
+      backup = parseBackup(await file.text());
     } catch (e) {
       await showAlert({ title: "Couldn't import backup", message: e.message || 'The file could not be read.', buttons: [{ label: 'OK', style: 'cancel' }] });
       return;
     }
-    offerImport(game, 'backup');
+    if (!backup.games.length) { offerImport(backup.game, 'backup'); return; }
+    Sheet.close();
+    const all = [backup.game].concat(backup.games);
+    const r = await showAlert({
+      title: 'Restore backup?',
+      message: 'This backup has ' + all.length + ' games. Games already on this phone are combined with their copies; the others are added to My Games. Nothing is deleted.',
+      buttons: [{ label: 'Cancel', style: 'cancel', value: false }, { label: 'Restore', style: 'preferred', value: true }],
+    });
+    if (!r.value) return;
+    const before = snapshot();
+    const res = addGames(state, all);
+    state = res.state;
+    commit({ animate: true });
+    toast({ text: 'Backup restored: ' + res.added + ' added, ' + res.merged + ' combined.', icon: 'check', duration: 6000,
+      action: { label: 'Undo', undo: true, fn: () => { restoreSnap(before); commit({ animate: true }); } } });
   });
 
   /** One tap: read a game link from the clipboard (iOS shows a "Paste" bubble). Falls back to a text box. */
@@ -2280,10 +2881,12 @@
     } else {
       const r = await showAlert({
         title: what,
-        message: label + n + ' of ' + TOTAL + ' found.\nYour current game has ' + cur + ' found.' + note,
+        message: label + n + ' of ' + TOTAL + ' found.\nYour current game has ' + cur + ' found.' + note +
+          '\n\nMerge combines both lists. New Game keeps yours in My Games.',
         buttons: [
-          { label: 'Replace My Game', style: 'destructive', value: 'replace' },
           { label: 'Merge Both Lists', style: 'default', value: 'merge' },
+          { label: 'Play as a New Game', style: 'default', value: 'new' },
+          { label: 'Replace My Game', style: 'destructive', value: 'replace' },
         ].concat(handoff ? [copyBtn] : [], [{ label: 'Cancel', style: 'cancel', value: null }]),
       });
       mode = r.value;
@@ -2304,7 +2907,7 @@
     requestPersist();
     const total = foundCount(state.game);
     toast({
-      text: (mode === 'merge' ? 'Merged. ' : 'Imported. ') + total + ' of ' + TOTAL + ' found.', icon: 'check', duration: 6000,
+      text: (mode === 'merge' ? 'Merged. ' : mode === 'new' ? 'Added as a new game. ' : 'Imported. ') + total + ' of ' + TOTAL + ' found.', icon: 'check', duration: 6000,
       action: { label: 'Undo', undo: true, fn: () => { restoreSnap(before); commit(); } },
     });
   }
@@ -2359,18 +2962,6 @@
     toast({ text: 'Restored. ' + foundCount(state.game) + ' of ' + TOTAL + ' found.', icon: 'check' });
   }
 
-  async function editName() {
-    const r = await showAlert({
-      title: 'Game Name',
-      message: 'Shown at the top of the screen and included when you share progress.',
-      input: { value: state.game.name, placeholder: 'e.g. Florida Road Trip 2026', maxLength: 60, autocapitalize: 'words' },
-      buttons: [{ label: 'Cancel', style: 'cancel', value: false }, { label: 'Save', style: 'preferred', value: true }],
-    });
-    if (!r.value) return;
-    state.game.name = r.text.trim().slice(0, 60);
-    commit();
-  }
-
   /* ---------- Sheet pages ---------- */
 
   function cell({ action, icon, color, label, value, chevron, cls }) {
@@ -2396,7 +2987,16 @@
       return '<div class="page-pad">' +
         group(
           cell({ action: 'name', icon: 'pencil', color: 'var(--orange)', label: 'Game Name', value: state.game.name || 'None', chevron: true }) +
+          cell({ action: 'games', icon: 'games', color: 'var(--blue)', label: 'My Games', value: String(allGames(state).length), chevron: true }) +
           cell({ action: 'stats', icon: 'chart', color: 'var(--green)', label: 'Statistics', chevron: true })) +
+        group(
+          cell({ action: 'map', icon: 'map', color: 'var(--teal)', label: 'Trip Map', value: Object.keys(state.game.locs).length + ' pins' }) +
+          cell({ action: 'recap', icon: 'trophy', color: 'var(--orange)', label: 'Trip Recap', chevron: true }) +
+          (state.game.endedAt
+            ? cell({ action: 'resume', icon: 'restore', color: 'var(--indigo)', label: 'Resume Trip' })
+            : cell({ action: 'finish', icon: 'flag', color: 'var(--indigo)', label: 'Finish Trip' })) +
+          cell({ action: 'newGame', icon: 'plus', color: 'var(--blue)', label: 'New Game' }),
+          'This Trip', 'Finish Trip ends the game and shows your recap. New Game keeps this one in My Games.') +
         group(
           cell({ action: 'shareGame', icon: 'qr', color: 'var(--blue)', label: 'Share Game', value: foundCount(state.game) + ' of ' + TOTAL, chevron: true }) +
           cell({ action: 'shareApp', icon: 'share', color: 'var(--indigo)', label: 'Share App' }),
@@ -2416,7 +3016,16 @@
         '</div>';
     },
     actions: {
-      name: editName,
+      name: () => renameFlow(state.game.id),
+      games: () => Sheet.push(gamesPage),
+      map: () => MapView.open(),
+      recap: () => Sheet.push(recapPage(state.game.id)),
+      finish: () => {
+        if (!foundCount(state.game)) { toast({ text: 'Find a plate first!' }); return; }
+        finishFlow();
+      },
+      resume: () => { state = resumeGame(state, state.game.id); commit(); toast({ text: 'Trip resumed', icon: 'check' }); },
+      newGame: newGameFlow,
       stats: () => Sheet.push(statsPage),
       shareGame: () => Sheet.push(sharePage),
       shareApp: shareApp,
@@ -2464,6 +3073,31 @@
     },
   };
 
+  function toggleCell(action, label, on, disabled) {
+    return '<button type="button" class="cell toggle-cell" role="switch" aria-checked="' + on + '" data-action="' + action + '"' + (disabled ? ' disabled' : '') + '>' +
+      '<span class="cell-label">' + esc(label) + '</span><span class="switch' + (on ? ' on' : '') + '" aria-hidden="true"></span></button>';
+  }
+
+  function locationSettings() {
+    const st = Loc.status();
+    const msg = {
+      unsupported: 'This browser can’t share your location.',
+      off: 'Finds are saved without a location.',
+      denied: 'Location access is turned off for this app. On your iPhone, open Settings › Privacy & Security › Location Services › Safari Websites and choose “While Using the App”.',
+      on: 'Each find saves where you were. The route is recorded only while the app is open on screen. Everything stays on this phone.',
+      waiting: 'Waiting for permission. If nothing happens, check Settings › Privacy & Security › Location Services › Safari Websites.',
+      notyet: 'You’ll be asked for permission when you find your next plate.',
+    }[st];
+    return '<h3 class="group-header">Location</h3>' +
+      '<div class="cell-group">' +
+        toggleCell('locToggle', 'Save Location With Finds', state.settings.location, st === 'unsupported') +
+        toggleCell('trackToggle', 'Record Route While Open', state.settings.track && state.settings.location, !state.settings.location) +
+      '</div>' +
+      '<p class="group-footer">' + esc(msg) + '</p>' +
+      '<h3 class="group-header">Distances</h3>' +
+      '<div class="cell-group pad">' + segmented('units', [['mi', 'Miles'], ['km', 'Kilometers']], state.settings.units) + '</div>';
+  }
+
   function segmented(name, options, current) {
     return '<div class="segmented" role="radiogroup">' + options.map(([v, l]) =>
       '<button type="button" role="radio" aria-checked="' + (v === current) + '" class="' + (v === current ? 'selected' : '') + '" data-action="' + name + '" data-value="' + v + '">' + esc(l) + '</button>').join('') + '</div>';
@@ -2477,6 +3111,7 @@
         '<h3 class="group-header">Appearance</h3>' +
         '<div class="cell-group pad">' + segmented('appearance', [['system', 'System'], ['light', 'Light'], ['dark', 'Dark']], state.settings.appearance) + '</div>' +
         '<p class="group-footer">System follows your iPhone’s Light/Dark setting.</p>' +
+        locationSettings() +
         '<h3 class="group-header">Sort Found Plates</h3>' +
         '<div class="cell-group pad">' + segmented('foundSort', [['alpha', 'A to Z'], ['recent', 'Recently Found']], state.settings.foundSort) + '</div>' +
         group(statRow('Saved On', 'This device') + statRow('Storage', persist), 'Your Data',
@@ -2491,6 +3126,13 @@
     actions: {
       appearance: (el) => { state.settings.appearance = el.dataset.value; applyTheme(); commit(); },
       foundSort: (el) => { state.settings.foundSort = el.dataset.value; commit({ animate: true }); },
+      units: (el) => { state.settings.units = el.dataset.value; commit(); },
+      locToggle: () => {
+        state.settings.location = !state.settings.location;
+        if (state.settings.location) { state.ui.locAsked = true; Loc.start(); } else Loc.stop();
+        commit();
+      },
+      trackToggle: () => { state.settings.track = !state.settings.track; commit(); },
     },
   };
 
@@ -2520,6 +3162,1098 @@
       copy: async () => { toast(await copyText(gameLink()) ? { text: 'Link copied', icon: 'check' } : { text: "Couldn't copy the link" }); },
     },
   };
+
+  /* ---------- Location (saved with each find, plus the route while the app is open) ----------
+   * Web apps can only use GPS while they're on screen, so the route is recorded
+   * whenever the app is open; each find gets the position at the moment of the tap. */
+
+  let saveTimer = null;
+  function saveQuiet() {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    saveState(storage, state);
+  }
+  function saveSoon() {
+    if (!saveTimer) saveTimer = setTimeout(saveQuiet, 30000);
+  }
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden' && saveTimer) saveQuiet(); });
+  root.addEventListener('pagehide', () => { if (saveTimer) saveQuiet(); });
+
+  const Loc = (function () {
+    let watchId = null;
+    let last = null;
+    let pending = [];
+    let denied = false;
+    const supported = () => !!(navigator.geolocation && navigator.geolocation.watchPosition);
+    const wanted = () => supported() && state.settings.location;
+
+    function toLoc(pos) {
+      const c = pos.coords;
+      return { lat: c.latitude, lon: c.longitude, acc: c.accuracy, alt: c.altitude, spd: c.speed, hd: c.heading, t: Date.now() };
+    }
+    function onFix(pos) {
+      const l = toLoc(pos);
+      last = l;
+      denied = false;
+      if (!state.ui.locGranted) { state.ui.locGranted = true; saveQuiet(); Sheet.refresh(); }
+      if (pending.length) {
+        const waiting = pending;
+        pending = [];
+        let changed = false;
+        waiting.forEach(({ abbr, ts }) => {
+          const next = setFindLocation(state, abbr, ts, l);
+          if (next !== state) { state = next; changed = true; }
+        });
+        if (changed) { commit(); MapView.refresh(); }
+      }
+      const g = state.game;
+      if (state.settings.track && !g.endedAt && foundCount(g) > 0 && l.acc <= 150) {
+        if (addTrackPoint(state, l.t, l.lat, l.lon)) { saveSoon(); MapView.refreshRoute(); }
+      }
+      MapView.onFix(l);
+    }
+    function onErr(e) {
+      if (e && e.code === 1) {
+        denied = true;
+        pending = [];
+        state.ui.locGranted = false;
+        stop();
+        saveQuiet();
+        Sheet.refresh();
+      }
+    }
+    function start() {
+      if (watchId != null || !wanted() || document.visibilityState === 'hidden') return;
+      try {
+        watchId = navigator.geolocation.watchPosition(onFix, onErr, { enableHighAccuracy: true, maximumAge: 5000, timeout: 60000 });
+      } catch (e) { watchId = null; }
+    }
+    function stop() {
+      if (watchId != null) { try { navigator.geolocation.clearWatch(watchId); } catch (e) { /* ignore */ } }
+      watchId = null;
+    }
+    const fresh = () => (last && Date.now() - last.t < 45000 ? last : null);
+
+    /** At the moment of a find: returns a position now if we have a fresh one, otherwise attaches one shortly. */
+    function forFind(abbr, ts) {
+      if (!wanted() || !state.ui.locAsked) return null;
+      const f = fresh();
+      if (f) return f;
+      waitFor(abbr, ts);
+      return null;
+    }
+    function waitFor(abbr, ts) {
+      pending.push({ abbr, ts });
+      setTimeout(() => { pending = pending.filter((p) => p.ts !== ts); }, 90000);
+      start();
+    }
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') stop();
+      else if (wanted() && state.ui.locGranted) start();
+    });
+
+    return {
+      start, stop, forFind, waitFor, wanted, supported,
+      last: () => last,
+      fresh,
+      status: () => (!supported() ? 'unsupported' : !state.settings.location ? 'off' : denied ? 'denied'
+        : state.ui.locGranted ? 'on' : state.ui.locAsked ? 'waiting' : 'notyet'),
+      boot() {
+        if (!wanted()) return;
+        if (state.ui.locGranted) { start(); return; }
+        try {
+          navigator.permissions.query({ name: 'geolocation' }).then((p) => {
+            if (p.state === 'granted') { state.ui.locAsked = true; start(); }
+          }).catch(() => {});
+        } catch (e) { /* no Permissions API */ }
+      },
+    };
+  })();
+
+  /** Asked once (first launch of this version): explain, then let iOS ask for permission. */
+  async function askLocationOnce() {
+    if (state.ui.locAsked || !Loc.supported() || !state.settings.location) return;
+    state.ui.locAsked = true;
+    saveQuiet();
+    const r = await showAlert({
+      title: 'New: Trip Map',
+      message: 'Save your location with each plate you find to see them all on a map, and get a trip recap at the end. Your location stays on this phone.',
+      buttons: [{ label: 'Not Now', style: 'cancel', value: false }, { label: 'Turn On', style: 'preferred', value: true }],
+    });
+    if (r.value) {
+      Loc.start();
+    } else {
+      state.settings.location = false;
+      saveQuiet();
+      toast({ text: 'You can turn it on anytime in ☰ › Settings.', duration: 3500 });
+    }
+  }
+
+  /* ---------- Formatting for places ---------- */
+
+  const units = () => state.settings.units;
+  const regionName = (code) => (PLATE_BY_ABBR[code] ? PLATE_BY_ABBR[code].name : Geo.regionName(code));
+  const dist = (km) => formatDistance(km, units());
+
+  const placeCache = new Map();
+  function placeOf(loc) {
+    if (!loc) return null;
+    const key = loc.lat + ',' + loc.lon;
+    if (placeCache.has(key)) return placeCache.get(key);
+    let out = null;
+    if (Geo.ready()) {
+      const c = Geo.nearestCity(loc.lon, loc.lat);
+      const where = Geo.regionNear(loc.lon, loc.lat);
+      out = { city: c, where };
+    }
+    placeCache.set(key, out);
+    return out;
+  }
+  /** "Savannah, GA", "near Macon, GA" or "40 mi from Macon, GA". */
+  function placeLabel(loc, short) {
+    const p = placeOf(loc);
+    if (!p || !p.city) return loc ? fmtCoord(loc) : '';
+    const c = p.city;
+    const name = c.name + ', ' + c.region;
+    if (c.km < 4) return name;
+    if (c.km < 40) return (short ? '' : 'near ') + name;
+    return short ? (p.where ? regionName(p.where) : name) : dist(c.km) + ' from ' + name;
+  }
+  function fmtCoord(l) {
+    return Math.abs(l.lat).toFixed(4) + '° ' + (l.lat >= 0 ? 'N' : 'S') + ', ' + Math.abs(l.lon).toFixed(4) + '° ' + (l.lon >= 0 ? 'E' : 'W');
+  }
+  function fmtWhenLong(ts) {
+    const d = new Date(ts);
+    return d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }) + ' at ' + formatTime(ts);
+  }
+  function fmtDateRange(a, b) {
+    if (!a) return 'Not started yet';
+    const o = { month: 'short', day: 'numeric' };
+    const da = new Date(a), db = new Date(b || a);
+    const y = (d) => (d.getFullYear() !== new Date().getFullYear() ? ', ' + d.getFullYear() : '');
+    if (sameDay(a, b || a)) return da.toLocaleDateString(undefined, o) + y(da);
+    return da.toLocaleDateString(undefined, o) + ' – ' + db.toLocaleDateString(undefined, o) + y(db);
+  }
+  const COMPASS = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
+  const plateName = (a) => (PLATE_BY_ABBR[a] ? PLATE_BY_ABBR[a].name : a);
+
+  /* ---------- Maps (drawn from the built-in map data, so they work with no signal) ---------- */
+
+  const MAP_FRAMES = () => {
+    const pad = (b, p) => [b[0] - p, b[1] - p, b[2] + p, b[3] + p];
+    return [pad(Geo.boxOf('AK'), 8), pad(Geo.boxOf('HI'), 8)];
+  };
+  let baseMapCache = null;
+  /** SVG markup for the land, lakes and inset frames. found: Set of plate codes to tint. */
+  function baseMapSVG(found) {
+    if (!Geo.ready()) return '';
+    if (!baseMapCache) {
+      const parts = { other: [], insets: [], frames: '', lakes: '' };
+      Geo.regions().forEach((r) => {
+        const d = Geo.pathFor(r.code);
+        const cls = r.kind === 'MX' ? 'land mx' : PLATE_BY_ABBR[r.code] ? 'land plate' : 'land ca';
+        (r.code === 'AK' || r.code === 'HI' ? parts.insets : parts.other).push({ code: r.code, d, cls });
+      });
+      parts.frames = MAP_FRAMES().map((b) =>
+        '<rect class="inset-frame" x="' + b[0].toFixed(1) + '" y="' + b[1].toFixed(1) + '" width="' + (b[2] - b[0]).toFixed(1) + '" height="' + (b[3] - b[1]).toFixed(1) + '" rx="6"/>').join('');
+      parts.lakes = '<path class="lake" d="' + Geo.lakePaths().join('') + '"/>';
+      baseMapCache = parts;
+    }
+    const P = baseMapCache;
+    const path = (r) => '<path class="' + r.cls + (found && found.has(r.code) ? ' found' : '') + '" data-code="' + r.code + '" d="' + r.d + '"/>';
+    return P.other.map(path).join('') + P.lakes + P.frames + P.insets.map(path).join('');
+  }
+
+  /** World bounds of everything worth showing for a game: finds and route, or the US + Canada plates. */
+  function interestBounds(recap) {
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    const add = (x, y) => { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; };
+    if (recap) {
+      recap.finds.forEach((f) => { if (f.loc) add(...Geo.project(f.loc.lon, f.loc.lat)); });
+      recap.route.forEach((p) => add(...Geo.project(p.lon, p.lat)));
+    }
+    if (x0 === Infinity) return defaultBounds();
+    const minSpan = 70; // about 450 km, so a single find shows its surroundings
+    const cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+    const w = Math.max(minSpan, x1 - x0), h = Math.max(minSpan, y1 - y0);
+    return [cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2];
+  }
+  let defaultBoundsCache = null;
+  function defaultBounds() {
+    if (defaultBoundsCache) return defaultBoundsCache;
+    let b = [Infinity, Infinity, -Infinity, -Infinity];
+    // The US (with the Alaska and Hawaii insets) plus southern Ontario and Québec.
+    PLATES.filter((p) => p.country === 'US').forEach((p) => {
+      const r = Geo.boxOf(p.abbr);
+      if (!r) return;
+      b = [Math.min(b[0], r[0]), Math.min(b[1], r[1]), Math.max(b[2], r[2]), Math.max(b[3], r[3])];
+    });
+    b[1] -= (b[3] - b[1]) * 0.12; // a little of Canada above the border
+    defaultBoundsCache = b;
+    return b;
+  }
+
+  /** Path data for the route, broken where the GPS jumped. */
+  function routePath(route) {
+    let d = '', prev = null;
+    route.forEach((p) => {
+      const [x, y] = Geo.project(p.lon, p.lat);
+      let jump = !prev;
+      if (prev) {
+        const km = distanceKm(prev.lon, prev.lat, p.lon, p.lat);
+        const h = Math.max(1 / 60, (p.t - prev.t) / 36e5);
+        if ((km > 5 && km / h > 250) || km > 400) jump = true;
+      }
+      d += (jump ? 'M' : 'L') + x.toFixed(1) + ' ' + y.toFixed(1);
+      prev = p;
+    });
+    return d;
+  }
+
+  /** A small static map (recap, detail pages). Tapping it opens the full map. */
+  function miniMapHTML(game, recap, opts) {
+    if (!Geo.ready()) return '';
+    opts = opts || {};
+    let b;
+    if (opts.focus) {
+      const [x, y] = Geo.project(opts.focus.lon, opts.focus.lat);
+      b = [x - 40, y - 26, x + 40, y + 26];
+    } else {
+      b = interestBounds(recap);
+    }
+    const w = b[2] - b[0], h = b[3] - b[1];
+    const aspect = opts.focus ? 80 / 52 : 16 / 10;
+    let vw = w * 1.15, vh = h * 1.15;
+    if (vw / vh > aspect) vh = vw / aspect; else vw = vh * aspect;
+    const cx = (b[0] + b[2]) / 2, cy = (b[1] + b[3]) / 2;
+    const vb = [cx - vw / 2, cy - vh / 2, vw, vh].map((v) => v.toFixed(1)).join(' ');
+    const sc = vw / 340; // keep marks a steady size whatever the zoom
+    const found = new Set(Object.keys(game.found));
+    let pins = '', top = '';
+    recap.finds.forEach((f) => {
+      if (!f.loc) return;
+      const [x, y] = Geo.project(f.loc.lon, f.loc.lat);
+      const hl = opts.focus && f.abbr === opts.abbr;
+      const c = '<circle class="mini-pin' + (hl ? ' hl' : '') + '" cx="' + x.toFixed(1) + '" cy="' + y.toFixed(1) + '" r="' + ((hl ? 6 : 4) * sc).toFixed(2) + '" stroke-width="' + (1.5 * sc).toFixed(2) + '"/>';
+      if (hl) top = c; else pins += c;
+    });
+    pins += top; // the highlighted pin goes on top
+    return '<button type="button" class="mini-map" data-action="openMap"' + (opts.abbr ? ' data-abbr="' + opts.abbr + '"' : '') + ' aria-label="Open the trip map">' +
+      '<svg viewBox="' + vb + '" preserveAspectRatio="xMidYMid slice" aria-hidden="true">' +
+        '<rect class="map-sea" x="-3000" y="-3000" width="6000" height="6000"/>' +
+        baseMapSVG(found) +
+        (recap.route.length > 1 ? '<path class="route" d="' + routePath(recap.route) + '" stroke-width="' + (2 * sc).toFixed(2) + '"/>' : '') +
+        pins +
+      '</svg>' +
+      '<span class="mini-map-label">' + ICON.map + 'Open Map</span>' +
+      '</button>';
+  }
+
+  const MapView = (function () {
+    const layer = $('mapLayer');
+    const svg = $('mapSvg');
+    const world = $('mapWorld');
+    const routeEl = $('mapRoute');
+    const overlay = $('mapOverlay');
+    const card = $('mapCard');
+    const chip = $('mapChip');
+    let gameId = null, game = null, recap = null, located = [];
+    let view = { k: 1, x: 0, y: 0 };
+    let W = 0, H = 0, kMin = 0.2, kMax = 80;
+    let selected = -1;
+    let built = false, drawQueued = false, anim = null;
+    let expanded = false;
+
+    const isOpen = () => !layer.hidden;
+
+    function size() {
+      const r = svg.getBoundingClientRect();
+      W = r.width || root.innerWidth;
+      H = r.height || root.innerHeight;
+    }
+    const insets = () => {
+      const cs = getComputedStyle(layer);
+      return {
+        top: parseFloat(cs.getPropertyValue('--map-top')) || 100,
+        bottom: (card.hidden ? 40 : card.offsetHeight + 24),
+      };
+    };
+    function fitTo(b, animate) {
+      size();
+      const ins = insets();
+      const pad = 28;
+      const aw = W - pad * 2, ah = H - ins.top - ins.bottom - pad;
+      const k = Math.min(kMax, Math.max(0.05, Math.min(aw / (b[2] - b[0]), ah / (b[3] - b[1]))));
+      const cx = (b[0] + b[2]) / 2, cy = (b[1] + b[3]) / 2;
+      const target = { k, x: W / 2 - cx * k, y: ins.top + ah / 2 + pad / 2 - cy * k };
+      kMin = Math.min(k, Math.min(W / 1400, H / 1000));
+      setView(target, animate);
+    }
+    function setView(v, animate) {
+      cancelAnimationFrame(anim);
+      if (!animate || reduceMotion()) { view = v; draw(); return; }
+      const from = Object.assign({}, view);
+      const t0 = performance.now();
+      const step = (t) => {
+        const p = Math.min(1, (t - t0) / 320);
+        const e = 1 - Math.pow(1 - p, 3);
+        // Interpolate zoom geometrically so it feels even.
+        const k = from.k * Math.pow(v.k / from.k, e);
+        const fx = (W / 2 - from.x) / from.k, fy = (H / 2 - from.y) / from.k;
+        const tx = (W / 2 - v.x) / v.k, ty = (H / 2 - v.y) / v.k;
+        const cx = fx + (tx - fx) * e, cy = fy + (ty - fy) * e;
+        view = { k, x: W / 2 - cx * k, y: H / 2 - cy * k };
+        draw();
+        if (p < 1) anim = requestAnimationFrame(step);
+      };
+      anim = requestAnimationFrame(step);
+    }
+    function zoomAt(factor, sx, sy, animate) {
+      const k = Math.min(kMax, Math.max(kMin, view.k * factor));
+      const f = k / view.k;
+      setView({ k, x: sx - (sx - view.x) * f, y: sy - (sy - view.y) * f }, animate);
+    }
+    function draw() {
+      if (drawQueued) return;
+      drawQueued = true;
+      requestAnimationFrame(() => { drawQueued = false; drawNow(); });
+    }
+
+    let clusters = [];
+    function drawNow() {
+      world.setAttribute('transform', 'translate(' + view.x.toFixed(2) + ' ' + view.y.toFixed(2) + ') scale(' + view.k.toFixed(5) + ')');
+      const sx = (wx) => wx * view.k + view.x, sy = (wy) => wy * view.k + view.y;
+      let html = '';
+
+      // City names, more as you zoom in.
+      const maxRank = view.k < 0.9 ? 1 : view.k < 1.6 ? 2 : view.k < 3 ? 4 : view.k < 6 ? 6 : view.k < 12 ? 8 : 10;
+      const taken = [];
+      let labels = 0;
+      for (const c of Geo.cities()) {
+        if (c.rank > maxRank || labels > 70) continue;
+        const [wx, wy] = Geo.project(c.lon, c.lat);
+        const x = sx(wx), y = sy(wy);
+        if (x < -20 || x > W + 20 || y < 60 || y > H) continue;
+        const w = c.name.length * 6.4 + 10;
+        if (taken.some((t) => x < t[2] && x + w > t[0] && y - 8 < t[3] && y + 8 > t[1])) continue;
+        taken.push([x - 4, y - 8, x + w, y + 8]);
+        labels++;
+        html += '<g class="city" transform="translate(' + x.toFixed(1) + ' ' + y.toFixed(1) + ')"><circle r="2.6"/><text x="6" y="4">' + esc(c.name) + '</text></g>';
+      }
+
+      // Pins, grouped when they'd overlap.
+      clusters = [];
+      located.forEach((f, i) => {
+        const x = sx(f.wx), y = sy(f.wy);
+        const near = clusters.find((c) => Math.abs(c.x - x) < 26 && Math.abs(c.y - y) < 26);
+        if (near) near.items.push(i); else clusters.push({ x, y, items: [i] });
+      });
+      clusters.forEach((c) => {
+        const sel = c.items.includes(selected);
+        const multi = c.items.length > 1;
+        const f = located[sel ? selected : c.items[c.items.length - 1]];
+        html += '<g class="pin' + (sel ? ' selected' : '') + (multi ? ' multi' : '') + '" transform="translate(' + c.x.toFixed(1) + ' ' + c.y.toFixed(1) + ')">' +
+          '<path d="M0 0c-2-6-11-10-11-18a11 11 0 0122 0c0 8-9 12-11 18z"/>' +
+          '<text y="-14.5">' + (multi && !sel ? c.items.length : f.abbr) + '</text>' +
+          '</g>';
+      });
+      const me = gameId === state.game.id && Loc.fresh();
+      if (me) {
+        const [wx, wy] = Geo.project(me.lon, me.lat);
+        html += '<g class="me" transform="translate(' + sx(wx).toFixed(1) + ' ' + sy(wy).toFixed(1) + ')"><circle r="14" class="halo"/><circle r="6.5"/></g>';
+      }
+      overlay.innerHTML = html;
+    }
+
+    function load(id) {
+      game = gameById(state, id);
+      if (!game) return false;
+      gameId = id;
+      recap = computeRecap(game, Date.now());
+      located = recap.finds.filter((f) => f.loc).map((f) => {
+        const [wx, wy] = Geo.project(f.loc.lon, f.loc.lat);
+        return Object.assign({ wx, wy }, f);
+      });
+      const found = new Set(Object.keys(game.found));
+      world.querySelectorAll('path.plate').forEach((p) => p.classList.toggle('found', found.has(p.dataset.code)));
+      routeEl.setAttribute('d', recap.route.length > 1 ? routePath(recap.route) : '');
+      $('mapTitle').textContent = game.name || (id === state.game.id ? 'Trip Map' : 'Saved Game');
+      const missing = recap.found - located.length;
+      chip.textContent = recap.found === 0 ? 'Plates you find will appear here'
+        : located.length === 0 ? 'No locations saved yet'
+          : located.length + ' on the map' + (missing ? ' · ' + missing + ' without a location' : '');
+      $('mapLocate').hidden = !(id === state.game.id && Loc.supported());
+      return true;
+    }
+
+    function open(opts) {
+      opts = opts || {};
+      if (!Geo.ready()) { toast({ text: 'The map could not be loaded.' }); return; }
+      if (!built) {
+        world.insertAdjacentHTML('afterbegin', '<rect class="map-sea" x="-20000" y="-20000" width="40000" height="40000"/>' + baseMapSVG(new Set()));
+        built = true;
+      }
+      if (!load(opts.gameId || state.game.id)) return;
+      if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+      layer.hidden = false;
+      docEl.classList.add('map-open');
+      requestAnimationFrame(() => layer.classList.add('open'));
+      selected = -1;
+      expanded = false;
+      card.hidden = true;
+      const i = opts.abbr ? located.findIndex((f) => f.abbr === opts.abbr) : -1;
+      requestAnimationFrame(() => {
+        if (i >= 0) {
+          select(i, false);
+          size();
+          const f = located[i];
+          const k = Math.max(view.k, 6);
+          const ins = insets();
+          setView({ k, x: W / 2 - f.wx * k, y: ins.top + (H - ins.top - ins.bottom) / 2 - f.wy * k }, false);
+        } else {
+          fitTo(interestBounds(recap), false);
+        }
+      });
+      $('mapDone').focus({ preventScroll: true });
+    }
+    function close() {
+      if (layer.hidden) return;
+      layer.classList.remove('open');
+      docEl.classList.remove('map-open');
+      setTimeout(() => { layer.hidden = true; card.hidden = true; }, reduceMotion() ? 0 : 280);
+    }
+
+    function cardHTML(f) {
+      const p = PLATE_BY_ABBR[f.abbr];
+      const n = located.indexOf(f);
+      return '<div class="map-card-head">' +
+          '<span class="plate-badge big">' + p.abbr + '</span>' +
+          '<div class="map-card-title"><strong>' + esc(p.name) + '</strong><span>#' + f.n + ' · ' + esc(formatFoundTime(f.ts, Date.now())) + '</span></div>' +
+          '<button type="button" class="map-card-close" data-map="deselect" aria-label="Close">' + ICON.close + '</button>' +
+        '</div>' +
+        '<div class="map-card-body">' + findFacts(game, recap, f, { compact: !expanded }) + '</div>' +
+        '<div class="map-card-foot">' +
+          '<button type="button" class="pill" data-map="prev" aria-label="Previous plate"' + (n <= 0 ? ' disabled' : '') + '>' + ICON.chevronLeft + '</button>' +
+          '<button type="button" class="pill wide" data-map="more">' + (expanded ? 'Show Less' : 'Show More') + '</button>' +
+          '<button type="button" class="pill wide" data-map="details">Details</button>' +
+          '<button type="button" class="pill" data-map="next" aria-label="Next plate"' + (n >= located.length - 1 ? ' disabled' : '') + '>' + ICON.chevronRight + '</button>' +
+        '</div>';
+    }
+    function select(i, pan) {
+      selected = i;
+      if (i < 0) { card.hidden = true; draw(); return; }
+      const f = located[i];
+      card.innerHTML = cardHTML(f);
+      card.classList.toggle('expanded', expanded);
+      card.hidden = false;
+      draw();
+      if (pan) {
+        size();
+        const ins = insets();
+        const x = f.wx * view.k + view.x, y = f.wy * view.k + view.y;
+        if (x < 40 || x > W - 40 || y < ins.top + 30 || y > H - ins.bottom - 10) {
+          setView({ k: view.k, x: W / 2 - f.wx * view.k, y: ins.top + (H - ins.top - ins.bottom) / 2 - f.wy * view.k }, true);
+        }
+      }
+    }
+
+    card.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-map]');
+      if (!b) return;
+      const a = b.dataset.map;
+      if (a === 'deselect') select(-1);
+      if (a === 'prev' && selected > 0) select(selected - 1, true);
+      if (a === 'next' && selected < located.length - 1) select(selected + 1, true);
+      if (a === 'more') { expanded = !expanded; select(selected, false); }
+      if (a === 'details') { const f = located[selected]; close(); openDetail(gameId, f.abbr); }
+    });
+
+    // ----- Touch: pan, pinch, tap, double-tap -----
+    const ptrs = new Map();
+    let gesture = null, lastTap = null;
+    svg.addEventListener('pointerdown', (e) => {
+      svg.setPointerCapture(e.pointerId);
+      ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      cancelAnimationFrame(anim);
+      if (ptrs.size === 1) gesture = { start: performance.now(), sx: e.clientX, sy: e.clientY, moved: 0, multi: false };
+      else if (gesture) gesture.multi = true;
+    });
+    svg.addEventListener('pointermove', (e) => {
+      const p = ptrs.get(e.pointerId);
+      if (!p) return;
+      const before = [...ptrs.values()].map((q) => ({ x: q.x, y: q.y }));
+      p.x = e.clientX; p.y = e.clientY;
+      const after = [...ptrs.values()];
+      const rect = svg.getBoundingClientRect();
+      if (after.length === 1) {
+        const dx = after[0].x - before[0].x, dy = after[0].y - before[0].y;
+        view = { k: view.k, x: view.x + dx, y: view.y + dy };
+        if (gesture) gesture.moved += Math.abs(dx) + Math.abs(dy);
+      } else if (after.length >= 2) {
+        const mid = (a) => ({ x: (a[0].x + a[1].x) / 2 - rect.left, y: (a[0].y + a[1].y) / 2 - rect.top });
+        const d = (a) => Math.hypot(a[0].x - a[1].x, a[0].y - a[1].y) || 1;
+        const m0 = mid(before), m1 = mid(after);
+        const k = Math.min(kMax, Math.max(kMin, view.k * d(after) / d(before)));
+        const f = k / view.k;
+        view = { k, x: m1.x - (m0.x - view.x) * f, y: m1.y - (m0.y - view.y) * f };
+        if (gesture) gesture.moved += 10;
+      }
+      draw();
+    });
+    const up = (e) => {
+      if (!ptrs.has(e.pointerId)) return;
+      ptrs.delete(e.pointerId);
+      if (ptrs.size || !gesture) return;
+      const g = gesture;
+      gesture = null;
+      if (g.multi || g.moved > 10 || performance.now() - g.start > 500) return;
+      const rect = svg.getBoundingClientRect();
+      const x = e.clientX - rect.left, y = e.clientY - rect.top;
+      const now = performance.now();
+      if (lastTap && now - lastTap.t < 320 && Math.hypot(x - lastTap.x, y - lastTap.y) < 30) {
+        lastTap = null;
+        zoomAt(2.2, x, y, true);
+        return;
+      }
+      lastTap = { t: now, x, y };
+      onTap(x, y);
+    };
+    svg.addEventListener('pointerup', up);
+    svg.addEventListener('pointercancel', (e) => { ptrs.delete(e.pointerId); gesture = null; });
+    svg.addEventListener('wheel', (e) => {
+      e.preventDefault();
+      const rect = svg.getBoundingClientRect();
+      zoomAt(Math.exp(-e.deltaY * 0.002), e.clientX - rect.left, e.clientY - rect.top, false);
+    }, { passive: false });
+
+    function onTap(x, y) {
+      let best = null, bd = 30 * 30;
+      clusters.forEach((c) => {
+        const d = (c.x - x) ** 2 + (c.y - 14 - y) ** 2; // pins point down; their head sits above the spot
+        if (d < bd) { bd = d; best = c; }
+      });
+      if (!best) { if (selected >= 0) select(-1); return; }
+      if (best.items.length > 1 && !best.items.includes(selected)) {
+        // A group of pins: zoom in to split it up, or show the first if they're all in one spot.
+        const pts = best.items.map((i) => located[i]);
+        const spread = Math.max(...pts.map((p) => p.wx)) - Math.min(...pts.map((p) => p.wx)) + Math.max(...pts.map((p) => p.wy)) - Math.min(...pts.map((p) => p.wy));
+        if (spread * view.k > 2 && view.k < kMax) { zoomAt(Math.min(4, 40 / (spread * view.k) + 1.5), best.x, best.y, true); return; }
+        select(best.items[0], false);
+        return;
+      }
+      const i = best.items.includes(selected) ? best.items[(best.items.indexOf(selected) + 1) % best.items.length] : best.items[0];
+      select(i, false);
+    }
+
+    $('mapDone').addEventListener('click', close);
+    $('mapFit').addEventListener('click', () => fitTo(interestBounds(recap), true));
+    $('mapLocate').addEventListener('click', () => {
+      const me = Loc.fresh();
+      if (me) {
+        size();
+        const [wx, wy] = Geo.project(me.lon, me.lat);
+        const k = Math.max(view.k, 8);
+        setView({ k, x: W / 2 - wx * k, y: H / 2 - wy * k }, true);
+        return;
+      }
+      if (!state.settings.location) { toast({ text: 'Location is off. Turn it on in ☰ › Settings.', duration: 4000 }); return; }
+      state.ui.locAsked = true;
+      Loc.start();
+      toast({ text: 'Finding your location…', duration: 2500 });
+      pendingLocate = true;
+    });
+    let pendingLocate = false;
+    chip.addEventListener('click', () => {
+      const missing = recap.found - located.length;
+      if (!missing) return;
+      const list = recap.finds.filter((f) => !f.loc).map((f) => plateName(f.abbr));
+      showAlert({
+        title: missing + ' without a location',
+        message: list.join(', ') + '\n\nThese were found before location was turned on, or the phone couldn’t get a GPS fix in time.',
+        buttons: [{ label: 'OK', style: 'cancel' }],
+      });
+    });
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && isOpen() && alertLayer.hidden && !Sheet.isOpen()) close(); });
+    root.addEventListener('resize', () => { if (isOpen()) { size(); draw(); } });
+
+    return {
+      open, close, isOpen,
+      refresh() { if (isOpen() && load(gameId)) { if (selected >= located.length) selected = -1; if (selected >= 0) select(selected, false); draw(); } },
+      refreshRoute() { if (isOpen() && gameId === state.game.id) { recap = computeRecap(state.game, Date.now()); routeEl.setAttribute('d', recap.route.length > 1 ? routePath(recap.route) : ''); } },
+      onFix(l) {
+        if (!isOpen()) return;
+        if (pendingLocate) {
+          pendingLocate = false;
+          size();
+          const [wx, wy] = Geo.project(l.lon, l.lat);
+          const k = Math.max(view.k, 8);
+          setView({ k, x: W / 2 - wx * k, y: H / 2 - wy * k }, true);
+        } else draw();
+      },
+      view: () => Object.assign({}, view),
+    };
+  })();
+
+  /* ---------- Find details (map card + detail page) ---------- */
+
+  function factRow(label, value, sub) {
+    return '<div class="fact"><span class="fact-label">' + esc(label) + '</span><span class="fact-value">' + esc(value) +
+      (sub ? '<small>' + esc(sub) + '</small>' : '') + '</span></div>';
+  }
+
+  /** The interesting facts about one find. */
+  function findFacts(game, recap, f, opts) {
+    opts = opts || {};
+    const p = PLATE_BY_ABBR[f.abbr];
+    const rows = [];
+    const l = f.loc;
+    if (l) {
+      const place = placeOf(l);
+      rows.push(factRow('Spotted', placeLabel(l)));
+      if (place && place.where) rows.push(factRow('You Were In', regionName(place.where)));
+      if (f.homeKm != null) {
+        rows.push(factRow('From Home', f.inHome ? 'Spotted in its home ' + (p.country === 'Canada' ? 'province' : p.abbr === 'DC' ? 'district' : 'state') : dist(f.homeKm) + ' from ' + p.name));
+      }
+    } else {
+      rows.push(factRow('Spotted', 'No location saved'));
+    }
+    if (f.gapMs != null) rows.push(factRow('After', formatGap(f.gapMs) + ' after ' + plateName(f.prev)));
+    else rows.push(factRow('Order', 'First plate of the trip!'));
+    if (f.note && f.note.by) rows.push(factRow('Spotted By', f.note.by));
+    if (opts.compact) return rows.slice(0, 3).join('');
+    rows.push(factRow('Found', fmtWhenLong(f.ts)));
+    rows.push(factRow('Trip Day', 'Day ' + f.day));
+    rows.push(factRow('Plate Number', '#' + f.n + ' of ' + recap.found + ' found'));
+    if (l) {
+      rows.push(factRow('Coordinates', fmtCoord(l)));
+      if (l.approx) rows.push(factRow('Accuracy', 'About 1 km (from a shared game)'));
+      else if (l.acc != null) rows.push(factRow('Accuracy', '± ' + (units() === 'km' ? l.acc + ' m' : Math.round(l.acc * 3.28084) + ' ft')));
+      if (l.alt != null) rows.push(factRow('Elevation', units() === 'km' ? l.alt.toLocaleString() + ' m' : Math.round(l.alt * 3.28084).toLocaleString() + ' ft'));
+      if (l.spd != null && l.spd > 0.5) rows.push(factRow('Your Speed', units() === 'km' ? Math.round(l.spd * 3.6) + ' km/h' : Math.round(l.spd * 2.23694) + ' mph'));
+      if (l.hd != null && l.spd > 0.5) rows.push(factRow('Heading', COMPASS[Math.round(l.hd / 45) % 8]));
+    }
+    rows.push(factRow('Nickname', p.nickname));
+    rows.push(factRow('Capital', p.capital));
+    if (f.note && f.note.text) rows.push(factRow('Note', f.note.text));
+    return rows.join('');
+  }
+
+  function formatGap(ms) {
+    const min = Math.round(ms / 60000);
+    if (min < 1) return 'Seconds';
+    if (min < 60) return min + ' min';
+    return formatDuration(ms);
+  }
+
+  function knownSpotters() {
+    const names = new Map();
+    allGames(state).forEach((g) => Object.values(g.notes).forEach((n) => { if (n.by) names.set(n.by.toLowerCase(), n.by); }));
+    return [...names.values()].sort((a, b) => a.localeCompare(b)).slice(0, 12);
+  }
+
+  function detailPage(gameId, abbr) {
+    return {
+      title: PLATE_BY_ABBR[abbr].name,
+      render() {
+        const game = gameById(state, gameId);
+        if (!game || !game.found[abbr]) {
+          return '<div class="page-pad"><p class="group-footer">This plate is no longer marked as found.</p></div>';
+        }
+        const recap = computeRecap(game, Date.now());
+        const f = recap.finds.find((x) => x.abbr === abbr);
+        const p = PLATE_BY_ABBR[abbr];
+        const note = game.notes[abbr] || {};
+        const current = gameId === state.game.id;
+        const spotters = knownSpotters().filter((n) => n !== note.by);
+        return '<div class="page-pad">' +
+          '<div class="detail-hero">' +
+            '<span class="plate-art"><small>' + esc(p.nickname) + '</small><b>' + p.abbr + '</b><small>' + esc(p.name) + '</small></span>' +
+            '<h2>' + esc(p.name) + (p.country === 'Canada' ? ' <span class="tag">Canada</span>' : '') + '</h2>' +
+            '<p>Found ' + esc(fmtWhenLong(f.ts)) + '</p>' +
+          '</div>' +
+          (f.loc ? miniMapHTML(game, recap, { focus: f.loc, abbr }) : '') +
+          '<div class="cell-group facts">' + findFacts(game, recap, f, {}) + '</div>' +
+          (!f.loc ? '<p class="group-footer">' + (state.settings.location ? 'The phone couldn’t get a GPS fix in time for this one.' : 'Turn on location in ☰ › Settings to save where you spot plates.') + '</p>' : '') +
+          '<h3 class="group-header">Spotted By</h3>' +
+          '<div class="cell-group pad">' +
+            '<input class="field" id="spotBy" type="text" maxlength="30" placeholder="Who saw it first?" autocapitalize="words" autocomplete="off" autocorrect="off" enterkeyhint="done" value="' + esc(note.by || '') + '">' +
+            (spotters.length ? '<div class="chips">' + spotters.map((n) => '<button type="button" class="chip" data-action="pickSpotter" data-name="' + esc(n) + '">' + esc(n) + '</button>').join('') + '</div>' : '') +
+          '</div>' +
+          '<h3 class="group-header">Note</h3>' +
+          '<div class="cell-group pad"><textarea class="field" id="spotNote" rows="3" maxlength="300" placeholder="Anything fun about this one? A camper van, a funny bumper sticker…">' + esc(note.text || '') + '</textarea></div>' +
+          '<div class="btn-stack">' +
+            (f.loc ? '<button type="button" class="btn secondary" data-action="openMap" data-abbr="' + abbr + '">' + ICON.map + 'View on Map</button>' : '') +
+          '</div>' +
+          (f.loc ? group(cell({ action: 'removeLoc', label: 'Remove Location', cls: 'destructive centered' })) : '') +
+          (current ? group(cell({ action: 'unfind', label: 'Mark as Not Found', cls: 'destructive centered' })) : '') +
+          '</div>';
+      },
+      mounted(el) {
+        const by = el.querySelector('#spotBy'), text = el.querySelector('#spotNote');
+        if (!by) return;
+        const save = () => {
+          const g = gameById(state, gameId);
+          if (!g || !g.found[abbr]) return;
+          const n = { by: by.value.trim().slice(0, 30), text: text.value.trim().slice(0, 300) };
+          if (n.by || n.text) g.notes[abbr] = Object.assign(n.by ? { by: n.by } : {}, n.text ? { text: n.text } : {});
+          else delete g.notes[abbr];
+          saveQuiet();
+        };
+        by.addEventListener('input', save);
+        text.addEventListener('input', save);
+        by.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); by.blur(); } });
+      },
+      actions: {
+        openMap: (el) => MapView.open({ gameId, abbr: el.dataset.abbr || abbr }),
+        pickSpotter: (el) => {
+          const input = document.getElementById('spotBy');
+          input.value = el.dataset.name;
+          input.dispatchEvent(new Event('input'));
+          Sheet.refresh();
+        },
+        removeLoc: async () => {
+          const r = await showAlert({
+            title: 'Remove location?', message: 'The plate stays found. Only where you spotted it is removed.',
+            buttons: [{ label: 'Cancel', style: 'cancel', value: false }, { label: 'Remove', style: 'destructive', value: true }],
+          });
+          if (!r.value) return;
+          state = updateGame(state, gameId, (g) => { delete g.locs[abbr]; });
+          commit();
+        },
+        unfind: () => { Sheet.pop(); unfindPlate(abbr); },
+      },
+    };
+  }
+
+  function openDetail(gameId, abbr) {
+    const page = detailPage(gameId, abbr);
+    if (Sheet.isOpen()) Sheet.push(page); else Sheet.open(page);
+  }
+
+  /* ---------- Trip recap ---------- */
+
+  function tile(label, value, sub, cls) {
+    return '<div class="tile' + (cls ? ' ' + cls : '') + '"><span class="tile-label">' + esc(label) + '</span><strong>' + esc(value) + '</strong>' +
+      (sub ? '<small>' + esc(sub) + '</small>' : '') + '</div>';
+  }
+
+  function recapPage(gameId) {
+    return {
+      title: 'Trip Recap',
+      render() {
+        const game = gameById(state, gameId);
+        if (!game) return '<div class="page-pad"><p class="group-footer">This game was deleted.</p></div>';
+        const now = Date.now();
+        const r = computeRecap(game, now);
+        const c = 2 * Math.PI * 52;
+        const tiles = [];
+        tiles.push(tile('Plates Found', r.found + ' of ' + TOTAL, r.percent + '% complete'));
+        tiles.push(tile('Trip Length', r.days ? r.days + (r.days === 1 ? ' day' : ' days') : '—', r.durationMs ? formatDuration(r.durationMs) : ''));
+        if (r.distanceKm > 0.5) tiles.push(tile('Distance', dist(r.distanceKm), 'while the app was open'));
+        if (r.regions.length) {
+          const ca = r.regions.some((x) => !PLATE_BY_ABBR[x] || PLATE_BY_ABBR[x].country === 'Canada');
+          const word = ca ? (r.regions.length === 1 ? 'region' : 'regions') : (r.regions.length === 1 ? 'state' : 'states');
+          tiles.push(tile('Driven Through', r.regions.length + ' ' + word, r.regions.join(' · ')));
+        }
+        if (r.bestDay && r.found > 1) tiles.push(tile('Best Day', r.bestDay.count + ' plates', new Date(r.bestDay.ts).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })));
+        if (r.farthest && r.farthest.homeKm > 0) tiles.push(tile('Farthest From Home', plateName(r.farthest.abbr), dist(r.farthest.homeKm) + ' away'));
+        if (r.fastest) tiles.push(tile('Quickest Pair', formatGap(r.fastest.ms), r.fastest.a + ' → ' + r.fastest.b));
+        if (r.longest && r.longest.ms > 3600000) tiles.push(tile('Longest Dry Spell', formatGap(r.longest.ms), 'before ' + plateName(r.longest.b)));
+        if (r.busiestHour != null && r.found >= 5) tiles.push(tile('Busiest Hour', formatHourRange(r.busiestHour), r.busiestCount + ' plates'));
+        if (r.homeFinds) tiles.push(tile('Spotted at Home', String(r.homeFinds), r.homeFinds === 1 ? 'plate in its own state' : 'plates in their own state'));
+        tiles.push(tile('Canada', r.canada + ' of 2', r.canada === 2 ? 'Bonjour!' : ''));
+        if (r.spotters.length) tiles.push(tile('Top Spotter', r.spotters[0].name, r.spotters[0].count + ' plates'));
+
+        const missing = SORTED_PLATES.filter((p) => !game.found[p.abbr]);
+        const status = game.endedAt ? 'Finished ' + formatFoundTime(game.endedAt, now) : r.complete ? 'All 53 found!' : 'In progress';
+        return '<div class="page-pad">' +
+          '<div class="recap-hero">' +
+            '<p class="eyebrow">' + esc(status) + '</p>' +
+            '<h2>' + esc(game.name || 'Road Trip') + '</h2>' +
+            '<p class="recap-dates">' + esc(fmtDateRange(r.startedAt, game.endedAt || (r.last && r.last.ts))) + '</p>' +
+            '<div class="recap-ring"><svg class="big-ring" viewBox="0 0 120 120" aria-hidden="true"><circle cx="60" cy="60" r="52" class="ring-track"/>' +
+              '<circle cx="60" cy="60" r="52" class="ring-fill" style="stroke-dasharray:' + c.toFixed(2) + ';stroke-dashoffset:' + (c * (1 - r.found / TOTAL)).toFixed(2) + '"/></svg>' +
+              '<div class="stats-hero-text"><strong>' + r.found + '</strong><span>of ' + TOTAL + '</span></div></div>' +
+          '</div>' +
+          miniMapHTML(game, r, {}) +
+          '<div class="tiles">' + tiles.join('') + '</div>' +
+          (r.spotters.length > 1 ? group(r.spotters.map((sp, i) => statRow((i === 0 ? '🏆 ' : '') + sp.name, sp.count + (sp.count === 1 ? ' plate' : ' plates'))).join(''), 'Spotters') : '') +
+          (r.found ? '<h3 class="group-header">Every Plate, in Order</h3><div class="cell-group">' + r.finds.map((f) =>
+            '<button type="button" class="cell find-cell" data-action="detail" data-abbr="' + f.abbr + '">' +
+              '<span class="find-n">' + f.n + '</span><span class="plate-badge">' + f.abbr + '</span>' +
+              '<span class="find-main"><span>' + esc(plateName(f.abbr)) + '</span><small>' + esc(formatFoundTime(f.ts, now) + (formatFoundTime(f.ts, now).includes(':') ? '' : ', ' + formatTime(f.ts)) + (f.loc ? ' · ' + placeLabel(f.loc, true) : '')) + '</small></span>' +
+              '<span class="cell-chevron">' + ICON.chevronRight + '</span></button>').join('') + '</div>' : '') +
+          (missing.length && missing.length < TOTAL ? '<h3 class="group-header">Still Missing (' + missing.length + ')</h3><div class="cell-group pad"><div class="badge-cloud">' +
+            missing.map((p) => '<span class="plate-badge muted" title="' + esc(p.name) + '">' + p.abbr + '</span>').join('') + '</div></div>' : '') +
+          '<div class="btn-stack">' +
+            '<button type="button" class="btn primary" data-action="shareImage">' + ICON.share + 'Share Recap Picture</button>' +
+            '<button type="button" class="btn secondary" data-action="openMap">' + ICON.map + 'Open Trip Map</button>' +
+          '</div>' +
+          '</div>';
+      },
+      actions: {
+        detail: (el) => Sheet.push(detailPage(gameId, el.dataset.abbr)),
+        openMap: () => MapView.open({ gameId }),
+        shareImage: () => shareRecapImage(gameId),
+      },
+    };
+  }
+
+  /* Recap picture: drawn on a canvas so it can go to Messages or Photos. */
+  async function shareRecapImage(gameId) {
+    const game = gameById(state, gameId);
+    if (!game) return;
+    const r = computeRecap(game, Date.now());
+    const W = 1080, H = 1350;
+    const cv = document.createElement('canvas');
+    cv.width = W; cv.height = H;
+    const ctx = cv.getContext('2d');
+    const font = (w, s) => w + ' ' + s + 'px -apple-system, BlinkMacSystemFont, "SF Pro Display", system-ui, sans-serif';
+    const grad = ctx.createLinearGradient(0, 0, W, H);
+    grad.addColorStop(0, '#0a84ff'); grad.addColorStop(1, '#5e5ce6');
+    ctx.fillStyle = grad; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = 'rgba(255,255,255,.8)';
+    ctx.font = font(600, 34);
+    ctx.fillText('THE LICENSE PLATE GAME', 72, 110);
+    ctx.fillStyle = '#fff';
+    ctx.font = font(800, 76);
+    let title = game.name || 'Road Trip Recap';
+    while (ctx.measureText(title).width > W - 144 && title.length > 4) title = title.slice(0, -2);
+    if (title !== (game.name || 'Road Trip Recap')) title = title.trimEnd() + '…';
+    ctx.fillText(title, 72, 200);
+    ctx.font = font(500, 36);
+    ctx.fillStyle = 'rgba(255,255,255,.85)';
+    ctx.fillText(fmtDateRange(r.startedAt, game.endedAt || (r.last && r.last.ts)), 72, 256);
+    ctx.font = font(800, 140);
+    ctx.fillStyle = '#fff';
+    ctx.fillText(String(r.found), 72, 420);
+    const nw = ctx.measureText(String(r.found)).width;
+    ctx.font = font(600, 48);
+    ctx.fillText('of 53 plates', 72 + nw + 22, 420);
+
+    // Map card
+    const mx = 60, my = 470, mw = W - 120, mh = 560;
+    ctx.save();
+    roundRect(ctx, mx, my, mw, mh, 36);
+    ctx.fillStyle = '#d8e9f8'; ctx.fill();
+    ctx.clip();
+    const b = interestBounds(r);
+    const bw = (b[2] - b[0]) * 1.15, bh = (b[3] - b[1]) * 1.15;
+    const k = Math.min(mw / bw, mh / bh);
+    const cx = (b[0] + b[2]) / 2, cy = (b[1] + b[3]) / 2;
+    ctx.translate(mx + mw / 2 - cx * k, my + mh / 2 - cy * k);
+    ctx.scale(k, k);
+    const found = new Set(Object.keys(game.found));
+    Geo.regions().forEach((reg) => {
+      const path = new Path2D(Geo.pathFor(reg.code));
+      ctx.fillStyle = reg.kind === 'MX' ? '#ecebe6' : found.has(reg.code) ? '#7fd99a' : PLATE_BY_ABBR[reg.code] ? '#ffffff' : '#ecebe6';
+      ctx.fill(path);
+      ctx.strokeStyle = '#a9a59a'; ctx.lineWidth = 1.2 / k; ctx.stroke(path);
+    });
+    ctx.fillStyle = '#b5d3ee';
+    Geo.lakePaths().forEach((d) => ctx.fill(new Path2D(d)));
+    if (r.route.length > 1) {
+      ctx.strokeStyle = '#0a84ff'; ctx.lineWidth = 5 / k; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+      ctx.stroke(new Path2D(routePath(r.route)));
+    }
+    r.finds.forEach((f) => {
+      if (!f.loc) return;
+      const [x, y] = Geo.project(f.loc.lon, f.loc.lat);
+      ctx.beginPath(); ctx.arc(x, y, 9 / k, 0, Math.PI * 2);
+      ctx.fillStyle = '#ff3b30'; ctx.fill();
+      ctx.lineWidth = 3 / k; ctx.strokeStyle = '#fff'; ctx.stroke();
+    });
+    ctx.restore();
+
+    // Stats
+    const stats = [
+      [r.days ? String(r.days) : '—', r.days === 1 ? 'day' : 'days'],
+      [r.distanceKm > 0.5 ? dist(r.distanceKm).replace(/ (mi|km)$/, '') : String(r.regions.length || '—'), r.distanceKm > 0.5 ? (units() === 'km' ? 'km driven' : 'miles driven') : 'states seen'],
+      [r.bestDay ? String(r.bestDay.count) : '0', 'best day'],
+    ];
+    stats.forEach(([v, l], i) => {
+      const x = 72 + i * ((W - 144) / 3);
+      ctx.fillStyle = '#fff'; ctx.font = font(800, 72); ctx.fillText(v, x, 1150);
+      ctx.fillStyle = 'rgba(255,255,255,.85)'; ctx.font = font(600, 32); ctx.fillText(l, x, 1196);
+    });
+    ctx.fillStyle = 'rgba(255,255,255,.75)';
+    ctx.font = font(500, 30);
+    const extra = r.farthest && r.farthest.homeKm > 0 ? 'Farthest from home: ' + plateName(r.farthest.abbr) + ' (' + dist(r.farthest.homeKm) + ')' : r.complete ? 'Found every plate!' : '';
+    if (extra) ctx.fillText(extra, 72, 1282);
+
+    const blob = await new Promise((res) => cv.toBlob(res, 'image/png'));
+    if (!blob) { toast({ text: 'Couldn’t make the picture.' }); return; }
+    const name = (game.name || 'road-trip').replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-').toLowerCase() + '-recap.png';
+    const file = new File([blob], name, { type: 'image/png' });
+    try {
+      if (navigator.canShare && navigator.canShare({ files: [file] })) {
+        await navigator.share({ files: [file], title: game.name || 'Road Trip Recap' });
+        return;
+      }
+    } catch (e) { if (e && e.name === 'AbortError') return; }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url; a.download = name;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    toast({ text: 'Picture saved', icon: 'check' });
+  }
+  function roundRect(ctx, x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+  }
+
+  /* ---------- My Games ---------- */
+
+  function gameSummary(g, now) {
+    const n = foundCount(g);
+    const r = { found: n, dates: '' };
+    const finds = Object.values(g.found);
+    const start = finds.length ? Math.min(...finds, g.startedAt || Infinity) : g.startedAt;
+    const end = g.endedAt || (finds.length ? Math.max(...finds) : null);
+    r.dates = start ? fmtDateRange(start, end) : 'Not started';
+    r.status = g.endedAt ? 'Finished' : n === TOTAL ? 'Complete' : '';
+    void now;
+    return r;
+  }
+
+  function gameCell(g, current, now) {
+    const s = gameSummary(g, now);
+    return '<button type="button" class="cell game-cell" data-action="game" data-id="' + g.id + '">' +
+      '<span class="game-ring">' + miniRing(s.found) + '</span>' +
+      '<span class="find-main"><span>' + esc(g.name || 'Untitled Game') +
+        (current ? ' <span class="tag blue">Playing</span>' : '') + (s.status ? ' <span class="tag green">' + s.status + '</span>' : '') + '</span>' +
+        '<small>' + s.found + ' of ' + TOTAL + ' · ' + esc(s.dates) + '</small></span>' +
+      '<span class="cell-chevron">' + ICON.chevronRight + '</span></button>';
+  }
+  function miniRing(n) {
+    const c = 2 * Math.PI * 15;
+    return '<svg viewBox="0 0 36 36" aria-hidden="true"><circle cx="18" cy="18" r="15" class="ring-track"/><circle cx="18" cy="18" r="15" class="ring-fill" style="stroke-dasharray:' +
+      c.toFixed(2) + ';stroke-dashoffset:' + (c * (1 - n / TOTAL)).toFixed(2) + '"/></svg>';
+  }
+
+  const gamesPage = {
+    title: 'My Games',
+    render() {
+      const now = Date.now();
+      const others = allGames(state).slice(1);
+      return '<div class="page-pad">' +
+        group(cell({ action: 'newGame', icon: 'plus', color: 'var(--blue)', label: 'New Game' }), null,
+          'Starts a fresh game. Your current game is kept here, so you can come back to it anytime.') +
+        group(gameCell(state.game, true, now), 'Playing Now') +
+        (others.length ? group(others.map((g) => gameCell(g, false, now)).join(''), 'Saved Games') : '<p class="group-footer">Games you finish or set aside will show up here.</p>') +
+        '</div>';
+    },
+    actions: {
+      newGame: newGameFlow,
+      game: (el) => Sheet.push(gamePage(el.dataset.id)),
+    },
+  };
+
+  function gamePage(id) {
+    return {
+      get title() { const g = gameById(state, id); return g ? g.name || 'Untitled Game' : 'Game'; },
+      render() {
+        const g = gameById(state, id);
+        if (!g) return '<div class="page-pad"><p class="group-footer">This game was deleted.</p></div>';
+        const now = Date.now();
+        const current = g.id === state.game.id;
+        const s = gameSummary(g, now);
+        const r = computeRecap(g, now);
+        return '<div class="page-pad">' +
+          miniMapHTML(g, r, {}) +
+          group(
+            statRow('Plates Found', s.found + ' of ' + TOTAL, r.percent + '%') +
+            statRow('Dates', s.dates) +
+            (r.distanceKm > 0.5 ? statRow('Distance', dist(r.distanceKm)) : '') +
+            statRow('Status', current ? (g.endedAt ? 'Playing · finished' : 'Playing now') : g.endedAt ? 'Finished' : 'Set aside')) +
+          group(
+            (!current ? cell({ action: 'play', icon: 'play', color: 'var(--green)', label: 'Play This Game' }) : '') +
+            cell({ action: 'recap', icon: 'trophy', color: 'var(--orange)', label: 'Trip Recap', chevron: true }) +
+            cell({ action: 'map', icon: 'map', color: 'var(--teal)', label: 'Trip Map' }) +
+            cell({ action: 'rename', icon: 'pencil', color: 'var(--gray)', label: 'Rename', value: g.name || 'None' }) +
+            (current && !g.endedAt && s.found ? cell({ action: 'finish', icon: 'flag', color: 'var(--indigo)', label: 'Finish Trip' }) : '') +
+            (g.endedAt ? cell({ action: 'resume', icon: 'restore', color: 'var(--indigo)', label: 'Resume Trip' }) : '')) +
+          '<div class="danger-zone">' + group(cell({ action: 'delete', label: 'Delete Game', cls: 'destructive centered' })) + '</div>' +
+          '</div>';
+      },
+      actions: {
+        openMap: () => MapView.open({ gameId: id }),
+        map: () => MapView.open({ gameId: id }),
+        recap: () => Sheet.push(recapPage(id)),
+        play: () => {
+          const before = snapshot();
+          state = switchGame(state, id);
+          commit({ animate: true });
+          Sheet.close();
+          toast({ text: 'Now playing “' + (state.game.name || 'Untitled Game') + '”', icon: 'check', duration: 5000,
+            action: { label: 'Undo', undo: true, fn: () => { restoreSnap(before); commit({ animate: true }); } } });
+        },
+        rename: () => renameFlow(id),
+        finish: () => finishFlow(),
+        resume: () => { state = resumeGame(state, id); commit(); toast({ text: 'Trip resumed', icon: 'check' }); },
+        delete: async () => {
+          const g = gameById(state, id);
+          const r = await showAlert({
+            title: 'Delete “' + (g.name || 'Untitled Game') + '”?',
+            message: foundCount(g) + ' found plates and their locations will be deleted.',
+            buttons: [{ label: 'Cancel', style: 'cancel', value: false }, { label: 'Delete', style: 'destructive', value: true }],
+          });
+          if (!r.value) return;
+          const before = snapshot();
+          state = deleteGame(state, id, Date.now());
+          commit({ animate: true });
+          Sheet.pop();
+          toast({ text: 'Game deleted', duration: 6000, action: { label: 'Undo', undo: true, fn: () => { restoreSnap(before); commit({ animate: true }); } } });
+        },
+      },
+    };
+  }
+
+  async function newGameFlow() {
+    const r = await showAlert({
+      title: 'New Game',
+      message: foundCount(state.game) ? 'Your current game (' + foundCount(state.game) + ' found) is kept in My Games.' : 'Give your trip a name, or leave it blank.',
+      input: { value: '', placeholder: 'e.g. Florida Road Trip 2026', maxLength: 60, autocapitalize: 'words' },
+      buttons: [{ label: 'Cancel', style: 'cancel', value: false }, { label: 'Start', style: 'preferred', value: true }],
+    });
+    if (!r.value) return;
+    const before = snapshot();
+    state = newGame(state, r.text, Date.now());
+    commit({ animate: true });
+    Sheet.close();
+    root.scrollTo({ top: 0, behavior: reduceMotion() ? 'auto' : 'smooth' });
+    toast({ text: 'New game started. Your last game is in My Games.', icon: 'check', duration: 5000,
+      action: { label: 'Undo', undo: true, fn: () => { restoreSnap(before); commit({ animate: true }); } } });
+  }
+
+  async function renameFlow(id) {
+    const g = gameById(state, id);
+    const r = await showAlert({
+      title: 'Game Name',
+      message: 'Shown at the top of the screen and included when you share progress.',
+      input: { value: g.name, placeholder: 'e.g. Florida Road Trip 2026', maxLength: 60, autocapitalize: 'words' },
+      buttons: [{ label: 'Cancel', style: 'cancel', value: false }, { label: 'Save', style: 'preferred', value: true }],
+    });
+    if (!r.value) return;
+    state = renameGame(state, id, r.text);
+    commit();
+  }
+
+  async function finishFlow() {
+    const n = foundCount(state.game);
+    const r = await showAlert({
+      title: 'Finish this trip?',
+      message: n + ' of ' + TOTAL + ' found. You’ll get a trip recap, and you can still resume it later. Spotting another plate also picks it back up.',
+      buttons: [{ label: 'Cancel', style: 'cancel', value: false }, { label: 'Finish Trip', style: 'preferred', value: true }],
+    });
+    if (!r.value) return;
+    state = finishGame(state, state.game.id, Date.now());
+    commit();
+    if (Sheet.isOpen()) Sheet.push(recapPage(state.game.id)); else Sheet.open(recapPage(state.game.id));
+  }
 
   /* ---------- In-app QR scanner ----------
    * Home Screen web apps can't receive links (iOS opens them in Safari), so the
@@ -2645,6 +4379,7 @@
 
   $('scanBtn').addEventListener('click', () => Scanner.open());
   $('menuBtn').addEventListener('click', () => { hidePanel(); Sheet.open(menuPage); });
+  $('mapBtn').addEventListener('click', () => { hidePanel(); MapView.open(); });
 
   /* ---------- Service worker ---------- */
 
@@ -2684,6 +4419,7 @@
   onViewport();
   onScroll();
   requestPersist();
+  Loc.boot();
   setupServiceWorker();
   if (loaded.status === 'recovered') {
     toast({ text: 'Saved data was damaged, so a fresh game was started. The old data was kept aside.', duration: 7000 });
@@ -2692,6 +4428,7 @@
   if (loaded.status !== 'unavailable') saveState(storage, state);
   checkHashForGame();
   root.addEventListener('hashchange', checkHashForGame);
+  setTimeout(askLocationOnce, 900);
   // Keep "Today 2:14 PM" labels current.
   setInterval(() => { if (document.visibilityState === 'visible') render(); }, 60000);
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') render(); });
@@ -2700,5 +4437,8 @@
   }
 
   // Hooks used by the automated browser tests.
-  root.PlateApp = { getState: () => clone(state), resetFlow, Sheet, Scanner };
+  root.PlateApp = {
+    getState: () => clone(state), resetFlow, Sheet, Scanner, MapView, Loc,
+    setState: (s) => { state = sanitizeState(s); commit(); },
+  };
 })(typeof window !== 'undefined' ? window : globalThis);

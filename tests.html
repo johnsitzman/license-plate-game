@@ -20,6 +20,7 @@
   <div id="summary">Running…</div>
   <div id="out"></div>
   <script>window.PLATE_TEST_MODE = true;</script>
+  <script src="mapdata.js"></script>
   <script src="app.js"></script>
   <script>
   (function () {
@@ -159,6 +160,7 @@
 
     /* ---------- Share link ---------- */
     group('Share link encode/decode');
+    const G = (g) => C.sanitizeGame(g); // full game shape
     const sampleGame = {
       name: 'Florida Road Trip 2026 🚗',
       startedAt: Date.UTC(2026, 11, 1, 14, 0),
@@ -166,7 +168,7 @@
     };
     check('round-trip preserves plates, timestamps (minute precision), start time and name', () => {
       const back = C.decodeGame(C.encodeGame(sampleGame));
-      eq(back, sampleGame);
+      eq(back, G(sampleGame));
     });
     check('round-trip with all 53 found', () => {
       const g = { name: '', startedAt: null, found: {} };
@@ -177,7 +179,7 @@
     });
     check('round-trip of an empty game', () => {
       const back = C.decodeGame(C.encodeGame({ name: '', startedAt: null, found: {} }));
-      eq(back, { name: '', startedAt: null, found: {} });
+      eq(back, G({}));
     });
     check('link is short: 17 plates + name < 120 chars; all 53 < 300 chars', () => {
       const g = { name: 'Florida Road Trip 2026', startedAt: Date.now() - 864e5 * 3, found: {} };
@@ -190,8 +192,8 @@
     check('code uses only URL-safe characters', () => ok(/^[A-Za-z0-9_-]+$/.test(C.encodeGame(sampleGame))));
     check('parseGameLink finds the code in a full URL or pasted text', () => {
       const code = C.encodeGame(sampleGame);
-      eq(C.parseGameLink('https://example.github.io/plates/#game=' + code), sampleGame);
-      eq(C.parseGameLink('Join me! https://x.io/#game=' + code + ' ok'), sampleGame);
+      eq(C.parseGameLink('https://example.github.io/plates/#game=' + code), G(sampleGame));
+      eq(C.parseGameLink('Join me! https://x.io/#game=' + code + ' ok'), G(sampleGame));
     });
     check('malformed links fail safely (no crash, returns null / throws cleanly)', () => {
       eq(C.parseGameLink('https://x.io/#game=%%%'), null);
@@ -280,7 +282,11 @@
     group('Save and load (including bad data)');
     check('save then load round-trips the whole state', () => {
       const st = memStorage();
-      let s = C.markFound(C.defaultState(), 'QC', 1e12);
+      let s = C.markFound(C.defaultState(), 'QC', 1e12, { lat: 45.5, lon: -73.56, acc: 12 });
+      s.game.id = 'abc123';
+      s.game.notes.QC = { by: 'Sam', text: 'Moving truck' };
+      s.game.track = [[1e12, 45.5, -73.56]];
+      s.games.push(C.sanitizeGame({ id: 'old111', name: 'Last Summer', found: { TX: 9e11 } }));
       s.ui.foundCollapsed = true;
       s.settings.foundSort = 'recent';
       ok(C.saveState(st, s));
@@ -296,6 +302,8 @@
     check('missing value → fresh game, status "new"', () => {
       const r = C.loadState(memStorage());
       eq(r.status, 'new');
+      ok(r.state.game.id, 'fresh game has an id');
+      r.state.game.id = '';
       eq(r.state, C.defaultState());
     });
     check('corrupted JSON → fresh game, raw data kept aside, no crash', () => {
@@ -321,8 +329,9 @@
       });
       const r = C.loadState(memStorage({ [C.STORAGE_KEY]: raw }));
       eq(r.status, 'ok');
-      eq(r.state.game, { name: '', startedAt: null, found: { TX: 1e12, OH: 1.1e12 } });
-      eq(r.state.settings, { appearance: 'system', foundSort: 'recent' });
+      eq(r.state.game.found, { TX: 1e12, OH: 1.1e12 });
+      eq([r.state.game.name, r.state.game.startedAt], ['', null]);
+      eq(r.state.settings, { appearance: 'system', foundSort: 'recent', location: true, track: true, units: 'mi' });
       eq(r.state.restore, null);
     });
     check('unversioned (schema 0) data is migrated without losing progress', () => {
@@ -358,6 +367,21 @@
       s.game.name = 'Trip';
       const back = C.parseBackupText(JSON.stringify(C.makeBackup(s, 2e12)));
       eq(back, s.game);
+    });
+    check('backup includes every saved game', () => {
+      let s = C.markFound(C.defaultState(), 'WY', 1e12);
+      s = C.newGame(s, 'Second', 1.1e12);
+      s = C.markFound(s, 'OH', 1.2e12, { lat: 40, lon: -83 });
+      const b = C.parseBackup(JSON.stringify(C.makeBackup(s, 2e12)));
+      eq(b.game.found, { OH: 1.2e12 });
+      eq(b.game.locs.OH, { lat: 40, lon: -83 });
+      eq(b.games.length, 1);
+      eq(b.games[0].found, { WY: 1e12 });
+    });
+    check('old single-game backups still import', () => {
+      const b = C.parseBackup(JSON.stringify({ app: 'plate-spotter', schema: 1, game: { name: 'Old', found: { TX: 1e12 } } }));
+      eq(b.game.found, { TX: 1e12 });
+      eq(b.games, []);
     });
     check('bad backup files give a readable error', () => {
       throws(() => C.parseBackupText(''));
@@ -449,6 +473,204 @@
       const d = new Uint8ClampedArray(300 * 300 * 4).fill(128);
       eq(C.qrDecodeImage(d, 300, 300), null);
     });
+
+
+    /* ---------- Locations, several games, recap ---------- */
+    group('Locations');
+    const SAV = { lat: 32.0809, lon: -81.0912, acc: 8.4, alt: 4.2, spd: 27.25 }; // Savannah, GA
+    check('a find can carry its location (rounded, cleaned)', () => {
+      const s = C.markFound(C.defaultState(), 'OH', 1e12, Object.assign({ junk: 1 }, SAV));
+      eq(s.game.locs.OH, { lat: 32.0809, lon: -81.0912, acc: 8, alt: 4, spd: 27.3 });
+    });
+    check('bad locations are ignored, the find still counts', () => {
+      [null, {}, { lat: 'x', lon: 1 }, { lat: 95, lon: 0 }, { lat: 10, lon: 200 }, { lat: NaN, lon: 1 }].forEach((l) => {
+        const s = C.markFound(C.defaultState(), 'OH', 1e12, l);
+        eq(s.game.found.OH, 1e12); eq(s.game.locs, {});
+      });
+    });
+    check('a late GPS fix attaches only to the same find', () => {
+      const s = C.markFound(C.defaultState(), 'OH', 1e12);
+      eq(C.setFindLocation(s, 'OH', 1e12, SAV).game.locs.OH.lat, 32.0809);
+      eq(C.setFindLocation(s, 'OH', 5, SAV).game.locs, {}, 'different find');
+      eq(C.setFindLocation(C.markNotFound(s, 'OH'), 'OH', 1e12, SAV).game.locs, {}, 'un-found since');
+    });
+    check('un-finding removes the location and note', () => {
+      let s = C.markFound(C.defaultState(), 'OH', 1e12, SAV);
+      s.game.notes.OH = { by: 'Sam' };
+      s = C.markNotFound(s, 'OH');
+      eq([s.game.locs, s.game.notes], [{}, {}]);
+    });
+    check('merge keeps the location of the earliest find', () => {
+      const a = { found: { OH: 2e12, TX: 1e12 }, locs: { OH: { lat: 1, lon: 1 }, TX: { lat: 2, lon: 2 } } };
+      const b = { found: { OH: 1.5e12, TX: 3e12, GA: 1e12 }, locs: { TX: { lat: 9, lon: 9 }, GA: { lat: 3, lon: 3 } } };
+      const m = C.mergeGames(a, b);
+      eq(m.locs, { TX: { lat: 2, lon: 2 }, GA: { lat: 3, lon: 3 } }, 'OH came from b (no location), TX stays from a');
+    });
+    check('route points are spaced out (no duplicates while parked)', () => {
+      const s = C.defaultState();
+      ok(C.addTrackPoint(s, 1e12, 32, -81));
+      ok(!C.addTrackPoint(s, 1e12 + 5e3, 32.0001, -81), 'parked');
+      ok(C.addTrackPoint(s, 1e12 + 6e4, 32.01, -81), '1 km later');
+      eq(s.game.track.length, 2);
+    });
+    check('share link v2 carries locations (about 1 km precision)', () => {
+      const T = 28333333 * 60000; // minute-aligned
+      const g = C.sanitizeGame({ name: 'Trip', found: { OH: T, TX: T + 6e5, ON: T + 9e5 }, locs: { OH: { lat: 39.9612, lon: -82.9988 }, ON: { lat: 43.6532, lon: -79.3832 } } });
+      const code = C.encodeGame(g);
+      const back = C.decodeGame(code);
+      eq(back.found, g.found);
+      eq(back.locs, { OH: { lat: 39.96, lon: -83, approx: true }, ON: { lat: 43.65, lon: -79.38, approx: true } });
+      ok(code.length < 60, 'still short: ' + code.length);
+    });
+    check('links without locations stay format 1 (older app versions can read them)', () => {
+      const code = C.encodeGame(sampleGame);
+      eq(code[0], 'A', 'first byte 1 → "A"');
+    });
+    check('share link with 53 located plates still fits a scannable QR code', () => {
+      const g = { found: {}, locs: {} };
+      C.PLATES.forEach((p, i) => { g.found[p.abbr] = 1.7e12 + i * 36e5; g.locs[p.abbr] = { lat: 30 + i * 0.37, lon: -120 + i * 0.91 }; });
+      const link = 'https://someone.github.io/license-plate-game/#game=' + C.encodeGame(g);
+      ok(link.length < 500, 'length ' + link.length);
+      eq(Object.keys(C.parseGameLink(link).locs).length, 53);
+      ok(C.qrEncode(link, 'L').version <= 15, 'QR version');
+    });
+
+    group('Several games (My Games)');
+    check('old saved data (schema 1) becomes the first game, progress intact', () => {
+      const raw = JSON.stringify({ schema: 1, game: { name: 'Florida', startedAt: 1e12, found: { TX: 1e12, GA: 1.1e12 } }, settings: { appearance: 'dark', foundSort: 'alpha' }, ui: { foundCollapsed: true }, restore: null });
+      const r = C.loadState(memStorage({ [C.STORAGE_KEY]: raw }));
+      eq(r.status, 'ok');
+      eq(r.state.schema, 2);
+      eq(r.state.game.found, { TX: 1e12, GA: 1.1e12 });
+      eq(r.state.game.name, 'Florida');
+      eq(r.state.games, []);
+      ok(r.state.game.id.length >= 4, 'gets an id');
+      eq(r.state.settings.appearance, 'dark');
+      eq(r.state.ui.foundCollapsed, true);
+    });
+    check('new game keeps the old one in My Games', () => {
+      let s = C.markFound(C.defaultState(), 'TX', 1e12);
+      s.game.id = 'first1';
+      s = C.newGame(s, '  Beach Trip  ', 2e12);
+      eq(s.game.name, 'Beach Trip');
+      eq(s.game.found, {});
+      eq(s.games.map((g) => g.id), ['first1']);
+      ok(s.game.id !== 'first1');
+    });
+    check('an untouched empty game is not saved when starting another', () => {
+      const s = C.newGame(C.defaultState(), 'X', 2e12);
+      eq(s.games, []);
+    });
+    check('switching games swaps them, nothing lost', () => {
+      let s = C.markFound(C.defaultState(), 'TX', 1e12); s.game.id = 'aaaa1';
+      s = C.newGame(s, 'B', 2e12); s = C.markFound(s, 'OH', 2.1e12);
+      const bId = s.game.id;
+      s = C.switchGame(s, 'aaaa1');
+      eq(s.game.found, { TX: 1e12 });
+      eq(s.games.map((g) => g.id), [bId]);
+      eq(s.games[0].found, { OH: 2.1e12 });
+    });
+    check('finishing, resuming, renaming', () => {
+      let s = C.markFound(C.defaultState(), 'TX', 1e12); s.game.id = 'aaaa1';
+      s = C.finishGame(s, 'aaaa1', 2e12); eq(s.game.endedAt, 2e12);
+      s = C.resumeGame(s, 'aaaa1'); eq(s.game.endedAt, null);
+      s = C.finishGame(s, 'aaaa1', 2e12);
+      s = C.markFound(s, 'OH', 3e12); eq(s.game.endedAt, null, 'finding a plate re-opens the trip');
+      s = C.renameGame(s, 'aaaa1', 'Renamed'); eq(s.game.name, 'Renamed');
+    });
+    check('deleting the current game falls back to the most recent saved one', () => {
+      let s = C.markFound(C.defaultState(), 'TX', 1e12); s.game.id = 'old001';
+      s = C.newGame(s, 'B', 2e12); s = C.markFound(s, 'OH', 2.1e12);
+      const d = C.deleteGame(s, s.game.id, 3e12);
+      eq(d.game.id, 'old001'); eq(d.games, []);
+      const d2 = C.deleteGame(d, 'old001', 3e12);
+      eq(d2.game.found, {}); ok(d2.game.id && d2.game.id !== 'old001');
+    });
+    check('import as a new game keeps the current one', () => {
+      let s = C.markFound(C.defaultState(), 'TX', 1e12); s.game.id = 'mine01';
+      const r = C.applyImport(s, { name: 'Theirs', found: { OH: 1e12 } }, 'new', 2e12);
+      eq(r.game.name, 'Theirs'); eq(r.games[0].id, 'mine01');
+      ok(r.game.id !== 'mine01');
+    });
+    check('merge/replace keep the current game id', () => {
+      let s = C.markFound(C.defaultState(), 'TX', 1e12); s.game.id = 'mine01';
+      eq(C.applyImport(s, { id: 'zzzz9', found: { OH: 1e12 } }, 'merge', 2e12).game.id, 'mine01');
+      eq(C.applyImport(s, { id: 'zzzz9', found: { OH: 1e12 } }, 'replace', 2e12).game.id, 'mine01');
+    });
+    check('restoring a backup merges games with the same id and adds new ones', () => {
+      let s = C.markFound(C.defaultState(), 'TX', 1e12); s.game.id = 'cur001';
+      const r = C.addGames(s, [{ id: 'cur001', found: { OH: 2e12 } }, { id: 'new001', name: 'Other', found: { GA: 1e12 } }, { found: {} }]);
+      eq([r.added, r.merged], [1, 1]);
+      eq(r.state.game.found, { TX: 1e12, OH: 2e12 });
+      eq(r.state.games.map((g) => g.name), ['Other']);
+    });
+    check('duplicate or missing ids are repaired on load', () => {
+      const raw = JSON.stringify({ schema: 2, game: { id: 'same01', found: {} }, games: [{ id: 'same01', found: { TX: 1e12 } }, { found: { OH: 1e12 } }] });
+      const st = C.loadState(memStorage({ [C.STORAGE_KEY]: raw })).state;
+      const ids = [st.game.id].concat(st.games.map((g) => g.id));
+      eq(new Set(ids).size, 3);
+    });
+    check('data saved by a newer app version still loads', () => {
+      const raw = JSON.stringify({ schema: 9, game: { found: { TX: 1e12 } }, futureThing: 1 });
+      const r = C.loadState(memStorage({ [C.STORAGE_KEY]: raw }));
+      eq(r.status, 'ok'); eq(r.state.game.found, { TX: 1e12 });
+    });
+
+    group('Map and recap');
+    check('map data: all 53 plates have an outline and a home point', () => {
+      ok(C.Geo.ready());
+      C.PLATES.forEach((p) => { ok(C.Geo.pathFor(p.abbr).length > 20, p.abbr); ok(C.Geo.centroid(p.abbr), p.abbr); });
+    });
+    const where = (lat, lon) => C.Geo.regionNear(lon, lat);
+    check('knows which state a spot is in', () => {
+      eq(where(32.08, -81.09), 'GA'); eq(where(33.75, -84.39), 'GA'); eq(where(30.27, -97.74), 'TX');
+      eq(where(43.65, -79.38), 'ON'); eq(where(45.50, -73.57), 'QC'); eq(where(38.9, -77.03), 'DC');
+      eq(where(61.2, -149.9), 'AK'); eq(where(21.3, -157.86), 'HI'); eq(where(57.05, -135.33), 'AK');
+      eq(where(41.82, -71.41), 'RI'); eq(where(39.16, -75.52), 'DE');
+      eq(where(45.0, -40.0), null, 'mid-Atlantic');
+    });
+    check('names the nearest city', () => {
+      eq(C.Geo.nearestCity(-81.09, 32.08).name, 'Savannah');
+      eq(C.Geo.nearestCity(-84.39, 33.75).name, 'Atlanta');
+    });
+    check('distance (Atlanta → Savannah ≈ 350 km)', () => {
+      const d = C.distanceKm(-84.39, 33.75, -81.09, 32.08);
+      ok(d > 340 && d < 360, d);
+      eq(C.formatDistance(d, 'mi'), '223 mi');
+      eq(C.formatDistance(d, 'km'), '360 km');
+    });
+    check('recap: counts, order, days, fastest pair, farthest from home, states driven through', () => {
+      const t0 = new Date(2026, 11, 1, 9, 0).getTime();
+      const g = C.sanitizeGame({
+        name: 'Trip', startedAt: t0, endedAt: t0 + 2 * 864e5,
+        found: { GA: t0 + 6e5, ON: t0 + 9e5, TX: t0 + 864e5 + 36e5, FL: t0 + 864e5 + 6 * 36e5 },
+        locs: { GA: { lat: 33.75, lon: -84.39 }, ON: { lat: 33.76, lon: -84.38 }, TX: { lat: 32.08, lon: -81.09 }, FL: { lat: 30.33, lon: -81.66 } },
+        notes: { GA: { by: 'Sam' }, ON: { by: 'Alex' }, TX: { by: 'Sam' } },
+        track: [[t0 + 5e5, 33.75, -84.39], [t0 + 864e5, 32.5, -83.0], [t0 + 864e5 + 30e5, 32.08, -81.09]],
+      });
+      const r = C.computeRecap(g, t0 + 3 * 864e5);
+      eq(r.finds.map((f) => f.abbr), ['GA', 'ON', 'TX', 'FL']);
+      eq(r.finds.map((f) => f.day), [1, 1, 2, 2]);
+      eq(r.finds[0].inHome, true); eq(r.finds[0].homeKm, 0);
+      eq(r.finds[1].where, 'GA');
+      eq(r.finds[2].near.name, 'Savannah');
+      eq(r.fastest.ms, 3e5); eq([r.fastest.a, r.fastest.b], ['GA', 'ON']); eq(r.longest.b, 'TX');
+      eq(r.farthest.abbr, 'ON');
+      eq(r.regions, ['FL', 'GA']);
+      eq(r.spotters, [{ name: 'Sam', count: 2 }, { name: 'Alex', count: 1 }]);
+      eq([r.bestDay.count, r.days, r.finished, r.canada, r.located], [2, 3, true, 1, 4]);
+      eq(C.computeRecap(Object.assign({}, g, { endedAt: null }), t0 + 30 * 864e5).days, 2, 'in progress: up to the latest find');
+      ok(r.distanceKm > 500 && r.distanceKm < 700, r.distanceKm);
+    });
+    check('recap ignores impossible GPS jumps', () => {
+      const pts = [{ t: 0, lat: 33.75, lon: -84.39 }, { t: 6e4, lat: 45.5, lon: -73.5 }, { t: 12e4, lat: 33.75, lon: -84.38 }];
+      ok(C.routeDistanceKm(pts) < 2);
+    });
+    check('recap of an empty game does not crash', () => {
+      const r = C.computeRecap(C.sanitizeGame({}), Date.now());
+      eq([r.found, r.fastest, r.farthest, r.distanceKm], [0, null, null, 0]);
+    });
+    check('busiest hour label', () => { eq(C.formatHourRange(14), '2–3 PM'); eq(C.formatHourRange(23), '11 PM–12 AM'); eq(C.formatHourRange(11), '11 AM–12 PM'); eq(C.formatHourRange(0), '12–1 AM'); });
 
     const summary = document.getElementById('summary');
     summary.textContent = results.failed ? results.failed + ' failed, ' + results.passed + ' passed' : 'All ' + results.passed + ' tests passed';

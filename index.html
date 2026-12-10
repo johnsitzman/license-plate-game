@@ -33,6 +33,9 @@
         <div class="nav-sub" id="navSub">0 of 53</div>
       </div>
       <div class="nav-side right">
+        <button type="button" class="icon-btn" id="mapBtn" aria-label="Trip map">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 6.5l5.5-2 6 2 5.5-2v13l-5.5 2-6-2-5.5 2z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M9 4.5v13M15 6.5v13" stroke="currentColor" stroke-width="2"/></svg>
+        </button>
         <button type="button" class="icon-btn" id="menuBtn" aria-label="Menu" aria-haspopup="dialog">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
         </button>
@@ -71,6 +74,15 @@
           </div>
           <ul class="suggestions" id="suggestions" role="listbox" aria-label="Suggestions" hidden></ul>
         </form>
+      </div>
+
+      <div class="trip-banner flip" id="tripBanner" hidden>
+        <p id="tripBannerText"></p>
+        <div class="trip-banner-actions">
+          <button type="button" class="pill primary" data-banner="recap">View Recap</button>
+          <button type="button" class="pill" data-banner="resume">Resume</button>
+          <button type="button" class="pill" data-banner="new">New Game</button>
+        </div>
       </div>
 
       <section class="list-section" id="lookingSection" aria-labelledby="lookingHeader">
@@ -113,6 +125,28 @@
     </div>
   </div>
 
+  <div class="map-layer" id="mapLayer" role="dialog" aria-modal="true" aria-labelledby="mapTitle" hidden>
+    <svg class="map-svg" id="mapSvg" aria-hidden="true">
+      <g id="mapWorld"><path class="route" id="mapRoute" d=""/></g>
+      <g id="mapOverlay"></g>
+    </svg>
+    <div class="map-top">
+      <button type="button" class="map-done" id="mapDone">Done</button>
+      <h2 class="map-title" id="mapTitle">Trip Map</h2>
+      <span class="map-spacer"></span>
+    </div>
+    <button type="button" class="map-chip" id="mapChip"></button>
+    <div class="map-controls">
+      <button type="button" class="map-ctl" id="mapLocate" aria-label="Show my location">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 3.5L3.5 11l7.5 2 2 7.5z" fill="currentColor"/></svg>
+      </button>
+      <button type="button" class="map-ctl" id="mapFit" aria-label="Show all finds">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+    </div>
+    <div class="map-card" id="mapCard" hidden></div>
+  </div>
+
   <div class="scanner" id="scanner" role="dialog" aria-modal="true" aria-labelledby="scanTitle" hidden>
     <video id="scanVideo" playsinline muted autoplay></video>
     <div class="scan-frame" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
@@ -132,6 +166,7 @@
   <input type="file" id="fileInput" accept=".json,application/json,text/plain" hidden>
 
   <noscript><p style="padding:24px">The License Plate Game needs JavaScript turned on.</p></noscript>
+  <script src="mapdata.js" defer></script>
   <script src="app.js" defer></script>
 </body>
 </html>

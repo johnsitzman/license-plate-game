@@ -1,13 +1,14 @@
 /* The License Plate Game service worker: caches the whole app for offline use.
  * To ship an update: change VERSION (and APP_VERSION in app.js), then deploy.
  * The new worker installs in the background; the app shows an "Update" toast. */
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 const CACHE = 'plate-spotter-' + VERSION;
 const ASSETS = [
   './',
   './index.html',
   './styles.css',
   './app.js',
+  './mapdata.js',
   './manifest.webmanifest',
   './icon.svg',
   './favicon-32.png',
