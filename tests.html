@@ -403,6 +403,53 @@
     });
     check('qrSvg returns an SVG string', () => ok(C.qrSvg('hello').startsWith('<svg')));
 
+    group('QR code reader (in-app scanner)');
+    const link = 'https://someone.github.io/license-plate-game/#game=' + C.encodeGame(sampleGame);
+    check('reads back every code it generates (all error levels, many sizes)', () => {
+      for (const ecl of ['L', 'M', 'Q', 'H']) {
+        for (let len = 1; len < 400; len += 23) {
+          const t = link.slice(0, len);
+          const q = C.qrEncode(t, ecl);
+          eq(C.qrDecodeMatrix((x, y) => q.modules[y][x], q.size), t, ecl + ' len ' + len);
+        }
+      }
+    });
+    check('repairs damaged squares with error correction', () => {
+      let seed = 99; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+      const q = C.qrEncode(link, 'M');
+      const m = q.modules.map((r) => r.slice());
+      for (let i = 0; i < q.size * q.size * 0.01; i++) { const x = (rnd() * q.size) | 0, y = (rnd() * q.size) | 0; m[y][x] = !m[y][x]; }
+      eq(C.qrDecodeMatrix((x, y) => m[y][x], q.size), link);
+    });
+    function photo(text, rot, persp, noise) {
+      const S = 600, q = C.qrEncode(text, 'M'), n = q.size + 8, half = 200;
+      const pts = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([u, v]) => {
+        const x = u * half * (1 + persp * v), y = v * half;
+        return [S / 2 + x * Math.cos(rot) - y * Math.sin(rot), S / 2 + x * Math.sin(rot) + y * Math.cos(rot)];
+      });
+      const inv = C.qrHomography(pts, [[0, 0], [n, 0], [n, n], [0, n]]);
+      let seed = 3; const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+      const data = new Uint8ClampedArray(S * S * 4);
+      for (let y = 0; y < S; y++) for (let x = 0; x < S; x++) {
+        const [u, v] = inv(x + 0.5, y + 0.5);
+        let val = 60;
+        if (u >= 0 && v >= 0 && u < n && v < n) {
+          const mx = Math.floor(u) - 4, my = Math.floor(v) - 4;
+          val = mx >= 0 && my >= 0 && mx < q.size && my < q.size && q.modules[my][mx] ? 25 : 225;
+        }
+        val += (rnd() - 0.5) * noise;
+        const i = (y * S + x) * 4; data[i] = data[i + 1] = data[i + 2] = val; data[i + 3] = 255;
+      }
+      return C.qrDecodeImage(data, S, S);
+    }
+    check('reads a straight photo of the code', () => eq(photo(link, 0, 0, 0), link));
+    check('reads a rotated photo (30°, upside down)', () => { eq(photo(link, 0.52, 0, 20), link); eq(photo(link, Math.PI, 0, 20), link); });
+    check('reads a tilted photo (perspective) with noise', () => eq(photo(link, 0.15, 0.15, 40), link));
+    check('returns null when there is no code', () => {
+      const d = new Uint8ClampedArray(300 * 300 * 4).fill(128);
+      eq(C.qrDecodeImage(d, 300, 300), null);
+    });
+
     const summary = document.getElementById('summary');
     summary.textContent = results.failed ? results.failed + ' failed, ' + results.passed + ' passed' : 'All ' + results.passed + ' tests passed';
     summary.className = results.failed ? 'fail' : 'pass';

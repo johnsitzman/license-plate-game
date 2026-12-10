@@ -23,7 +23,11 @@
 <body>
   <div id="app">
     <header class="navbar" id="navbar">
-      <div class="nav-side"></div>
+      <div class="nav-side">
+        <button type="button" class="icon-btn" id="scanBtn" aria-label="Scan a shared game code">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8.5V6a2 2 0 012-2h2.5M15.5 4H18a2 2 0 012 2v2.5M20 15.5V18a2 2 0 01-2 2h-2.5M8.5 20H6a2 2 0 01-2-2v-2.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M8 8h3v3H8zM13 13h3v3h-3zM13 8h3v3h-3zM8 13h3v3H8z" fill="currentColor"/></svg>
+        </button>
+      </div>
       <div class="nav-center" aria-hidden="true">
         <div class="nav-title" id="navTitle">The License Plate Game</div>
         <div class="nav-sub" id="navSub">0 of 53</div>
@@ -106,6 +110,20 @@
         </div>
       </div>
       <div class="sheet-pages"></div>
+    </div>
+  </div>
+
+  <div class="scanner" id="scanner" role="dialog" aria-modal="true" aria-labelledby="scanTitle" hidden>
+    <video id="scanVideo" playsinline muted autoplay></video>
+    <div class="scan-frame" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+    <div class="scan-top">
+      <button type="button" class="scan-cancel" id="scanCancel">Cancel</button>
+      <h2 class="scan-title" id="scanTitle">Scan Game Code</h2>
+      <span class="scan-spacer"></span>
+    </div>
+    <div class="scan-bottom">
+      <p class="scan-hint" id="scanHint" aria-live="polite"></p>
+      <button type="button" class="scan-paste" id="scanPaste">Paste a Link Instead</button>
     </div>
   </div>
 

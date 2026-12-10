@@ -15,7 +15,7 @@
    * 1. CORE
    * ===================================================================== */
 
-  const APP_VERSION = '1.0.1';
+  const APP_VERSION = '1.1.0';
   const SCHEMA_VERSION = 1;
   const STORAGE_KEY = 'plateSpotter.state';
   const MILESTONES = [10, 25, 50];
@@ -861,7 +861,494 @@
         '<rect width="' + n + '" height="' + n + '" fill="#fff"/><path d="' + d + '" fill="#000"/></svg>';
     }
 
-    return { encode, toSvg };
+
+    /* ---------- QR reader (for the in-app scanner) ----------
+     * Finds the three finder patterns in a camera frame, corrects perspective,
+     * samples the grid, then reads format info, unmasks, de-interleaves and
+     * repairs damaged bytes with Reed-Solomon error correction. */
+    const MASKS = [
+      (x, y) => (x + y) % 2 === 0,
+      (x, y) => y % 2 === 0,
+      (x) => x % 3 === 0,
+      (x, y) => (x + y) % 3 === 0,
+      (x, y) => (Math.floor(x / 3) + Math.floor(y / 2)) % 2 === 0,
+      (x, y) => ((x * y) % 2) + ((x * y) % 3) === 0,
+      (x, y) => (((x * y) % 2) + ((x * y) % 3)) % 2 === 0,
+      (x, y) => (((x + y) % 2) + ((x * y) % 3)) % 2 === 0,
+    ];
+
+    const EXP = new Array(512);
+    const LOG = new Array(256).fill(0);
+    (function () {
+      let x = 1;
+      for (let i = 0; i < 255; i++) { EXP[i] = x; LOG[x] = i; x <<= 1; if (x & 0x100) x ^= 0x11d; }
+      for (let i = 255; i < 512; i++) EXP[i] = EXP[i - 255];
+    })();
+    const gMul = (a, b) => (a && b ? EXP[LOG[a] + LOG[b]] : 0);
+    const gDiv = (a, b) => (a ? EXP[(LOG[a] + 255 - LOG[b]) % 255] : 0);
+    const gPow = (e) => EXP[((e % 255) + 255) % 255];
+    const polyEval = (p, x) => { let y = 0; for (let i = p.length - 1; i >= 0; i--) y = gMul(y, x) ^ p[i]; return y; };
+
+    /** Repairs a block (data + ecc bytes) in place. Returns false if it can't be fixed. */
+    function rsCorrect(block, ecc) {
+      const n = block.length;
+      const S = new Array(ecc);
+      let bad = false;
+      for (let i = 0; i < ecc; i++) {
+        const a = gPow(i);
+        let s = 0;
+        for (let k = 0; k < n; k++) s = gMul(s, a) ^ block[k];
+        S[i] = s;
+        if (s) bad = true;
+      }
+      if (!bad) return true;
+      // Berlekamp–Massey: error locator polynomial C (low → high degree)
+      let C = [1], B = [1], L = 0, m = 1, b = 1;
+      for (let r = 0; r < ecc; r++) {
+        let d = S[r];
+        for (let i = 1; i <= L; i++) d ^= gMul(C[i] || 0, S[r - i]);
+        if (d === 0) { m++; continue; }
+        const coef = gDiv(d, b);
+        const T = C.slice();
+        while (C.length < B.length + m) C.push(0);
+        for (let i = 0; i < B.length; i++) C[i + m] ^= gMul(coef, B[i]);
+        if (2 * L <= r) { L = r + 1 - L; B = T; b = d; m = 1; } else m++;
+      }
+      while (C.length > 1 && C[C.length - 1] === 0) C.pop();
+      if (C.length - 1 !== L || 2 * L > ecc) return false;
+      const omega = new Array(ecc).fill(0);
+      for (let i = 0; i < ecc; i++) for (let j = 0; j < C.length && i + j < ecc; j++) omega[i + j] ^= gMul(S[i], C[j]);
+      const deriv = C.map((c, i) => (i % 2 === 1 ? c : 0)).slice(1);
+      let fixed = 0;
+      for (let k = 0; k < n; k++) {
+        const p = n - 1 - k;
+        const xInv = gPow(-p);
+        if (polyEval(C, xInv) !== 0) continue;
+        const den = polyEval(deriv, xInv);
+        if (!den) return false;
+        block[k] ^= gMul(gPow(p), gDiv(polyEval(omega, xInv), den));
+        fixed++;
+      }
+      return fixed === L;
+    }
+
+    function functionMap(ver) {
+      const size = ver * 4 + 17;
+      const fn = Array.from({ length: size }, () => new Uint8Array(size));
+      const mark = (x, y) => { if (x >= 0 && y >= 0 && x < size && y < size) fn[y][x] = 1; };
+      for (let i = 0; i < size; i++) { mark(6, i); mark(i, 6); }
+      [[3, 3], [size - 4, 3], [3, size - 4]].forEach(([cx, cy]) => {
+        for (let dy = -4; dy <= 4; dy++) for (let dx = -4; dx <= 4; dx++) mark(cx + dx, cy + dy);
+      });
+      const ap = alignPositions(ver);
+      const na = ap.length;
+      for (let i = 0; i < na; i++) {
+        for (let j = 0; j < na; j++) {
+          if ((i === 0 && j === 0) || (i === 0 && j === na - 1) || (i === na - 1 && j === 0)) continue;
+          for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) mark(ap[i] + dx, ap[j] + dy);
+        }
+      }
+      for (let i = 0; i <= 8; i++) { mark(8, i); mark(i, 8); }
+      for (let i = 0; i < 8; i++) { mark(size - 1 - i, 8); mark(8, size - 1 - i); }
+      if (ver >= 7) {
+        for (let i = 0; i < 18; i++) { const a = size - 11 + (i % 3), c = Math.floor(i / 3); mark(a, c); mark(c, a); }
+      }
+      return fn;
+    }
+
+    const bitCount = (v) => { let c = 0; while (v) { c += v & 1; v >>>= 1; } return c; };
+
+    /** Decodes a grid of modules. get(x, y) returns true for dark. Returns the text or null. */
+    function decodeMatrix(get, size) {
+      const ver = (size - 17) / 4;
+      if (!Number.isInteger(ver) || ver < 1 || ver > 40) return null;
+      let f1 = 0, f2 = 0;
+      const p1 = [];
+      for (let i = 0; i <= 5; i++) p1.push([8, i]);
+      p1.push([8, 7], [8, 8], [7, 8]);
+      for (let i = 9; i < 15; i++) p1.push([14 - i, 8]);
+      p1.forEach(([x, y], i) => { if (get(x, y)) f1 |= 1 << i; });
+      for (let i = 0; i < 15; i++) {
+        const [x, y] = i < 8 ? [size - 1 - i, 8] : [8, size - 15 + i];
+        if (get(x, y)) f2 |= 1 << i;
+      }
+      let ecl = -1, mask = -1, bestD = 99;
+      for (let e = 0; e < 4; e++) {
+        for (let mk = 0; mk < 8; mk++) {
+          const d = (FORMAT_ECL[e] << 3) | mk;
+          let rem = d;
+          for (let i = 0; i < 10; i++) rem = (rem << 1) ^ ((rem >>> 9) * 0x537);
+          const fb = ((d << 10) | rem) ^ 0x5412;
+          const dist = Math.min(bitCount(fb ^ f1), bitCount(fb ^ f2));
+          if (dist < bestD) { bestD = dist; ecl = e; mask = mk; }
+        }
+      }
+      if (bestD > 3) return null;
+
+      const fn = functionMap(ver);
+      const total = Math.floor(rawModules(ver) / 8);
+      const bytes = new Array(total).fill(0);
+      let bi = 0;
+      for (let right = size - 1; right >= 1; right -= 2) {
+        if (right === 6) right = 5;
+        for (let vert = 0; vert < size; vert++) {
+          for (let j = 0; j < 2; j++) {
+            const x = right - j;
+            const y = ((right + 1) & 2) === 0 ? size - 1 - vert : vert;
+            if (!fn[y][x] && bi < total * 8) {
+              let bit = !!get(x, y);
+              if (MASKS[mask](x, y)) bit = !bit;
+              if (bit) bytes[bi >> 3] |= 0x80 >> (bi & 7);
+              bi++;
+            }
+          }
+        }
+      }
+
+      const nb = ECC_BLOCKS[ecl][ver];
+      const eccLen = ECC_CODEWORDS[ecl][ver];
+      const numShort = nb - (total % nb);
+      const shortLen = Math.floor(total / nb);
+      const blocks = Array.from({ length: nb }, () => []);
+      let k = 0;
+      for (let i = 0; i <= shortLen; i++) {
+        for (let j = 0; j < nb; j++) {
+          if (i === shortLen - eccLen && j < numShort) continue;
+          blocks[j].push(bytes[k++]);
+        }
+      }
+      const data = [];
+      for (const blk of blocks) {
+        if (!rsCorrect(blk, eccLen)) return null;
+        for (let i = 0; i < blk.length - eccLen; i++) data.push(blk[i]);
+      }
+
+      // Parse segments
+      let pos = 0;
+      const read = (n) => {
+        let v = 0;
+        for (let i = 0; i < n; i++) { v = (v << 1) | ((data[pos >> 3] >> (7 - (pos & 7))) & 1); pos++; }
+        return v;
+      };
+      const out = [];
+      const ALNUM = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:';
+      const cc = (a, b, c) => (ver <= 9 ? a : ver <= 26 ? b : c);
+      while (pos + 4 <= data.length * 8) {
+        const mode = read(4);
+        if (mode === 0) break;
+        if (mode === 4) {
+          const n = read(cc(8, 16, 16));
+          if (pos + n * 8 > data.length * 8) return null;
+          for (let i = 0; i < n; i++) out.push(read(8));
+        } else if (mode === 2) {
+          let n = read(cc(9, 11, 13));
+          while (n >= 2) { const v = read(11); out.push(ALNUM.charCodeAt((v / 45) | 0), ALNUM.charCodeAt(v % 45)); n -= 2; }
+          if (n === 1) out.push(ALNUM.charCodeAt(read(6)));
+        } else if (mode === 1) {
+          let n = read(cc(10, 12, 14));
+          while (n >= 3) { String(read(10)).padStart(3, '0').split('').forEach((ch) => out.push(ch.charCodeAt(0))); n -= 3; }
+          if (n === 2) String(read(7)).padStart(2, '0').split('').forEach((ch) => out.push(ch.charCodeAt(0)));
+          if (n === 1) out.push(48 + read(4));
+        } else return null;
+      }
+      try { return new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(out)); } catch (e) { return null; }
+    }
+
+    /** Maps 4 source points to 4 destination points. Returns (x, y) => [x', y']. */
+    function homography(src, dst) {
+      const A = [], bv = [];
+      for (let i = 0; i < 4; i++) {
+        const [u, v] = src[i], [x, y] = dst[i];
+        A.push([u, v, 1, 0, 0, 0, -u * x, -v * x]); bv.push(x);
+        A.push([0, 0, 0, u, v, 1, -u * y, -v * y]); bv.push(y);
+      }
+      for (let c = 0; c < 8; c++) {
+        let p = c;
+        for (let r = c + 1; r < 8; r++) if (Math.abs(A[r][c]) > Math.abs(A[p][c])) p = r;
+        if (Math.abs(A[p][c]) < 1e-12) return null;
+        [A[c], A[p]] = [A[p], A[c]]; [bv[c], bv[p]] = [bv[p], bv[c]];
+        for (let r = 0; r < 8; r++) {
+          if (r === c) continue;
+          const f = A[r][c] / A[c][c];
+          if (!f) continue;
+          for (let k2 = c; k2 < 8; k2++) A[r][k2] -= f * A[c][k2];
+          bv[r] -= f * bv[c];
+        }
+      }
+      const h = bv.map((v, i) => v / A[i][i]);
+      return (u, v) => {
+        const w = h[6] * u + h[7] * v + 1;
+        return [(h[0] * u + h[1] * v + h[2]) / w, (h[3] * u + h[4] * v + h[5]) / w];
+      };
+    }
+
+    function binarize(gray, w, h) {
+      const W = w + 1;
+      const integ = new Uint32Array(W * (h + 1));
+      for (let y = 0; y < h; y++) {
+        let row = 0;
+        for (let x = 0; x < w; x++) {
+          row += gray[y * w + x];
+          integ[(y + 1) * W + x + 1] = integ[y * W + x + 1] + row;
+        }
+      }
+      const r = Math.max(8, Math.round(Math.min(w, h) / 14));
+      const bin = new Uint8Array(w * h);
+      for (let y = 0; y < h; y++) {
+        const y0 = Math.max(0, y - r), y1 = Math.min(h, y + r + 1);
+        for (let x = 0; x < w; x++) {
+          const x0 = Math.max(0, x - r), x1 = Math.min(w, x + r + 1);
+          const cnt = (x1 - x0) * (y1 - y0);
+          const sum = integ[y1 * W + x1] - integ[y0 * W + x1] - integ[y1 * W + x0] + integ[y0 * W + x0];
+          bin[y * w + x] = (gray[y * w + x] + 4) * cnt < sum ? 1 : 0;
+        }
+      }
+      return bin;
+    }
+
+    function ratioOK(c, tol) {
+      const total = c[0] + c[1] + c[2] + c[3] + c[4];
+      if (total < 7) return false;
+      const m = total / 7, v = m * (tol || 0.6);
+      return Math.abs(m - c[0]) < v && Math.abs(m - c[1]) < v && Math.abs(3 * m - c[2]) < 3 * v &&
+        Math.abs(m - c[3]) < v && Math.abs(m - c[4]) < v;
+    }
+
+    function crossCheck(bin, w, h, cx, cy, dx, dy, tol) {
+      const at = (i) => {
+        const x = cx + i * dx, y = cy + i * dy;
+        return x < 0 || y < 0 || x >= w || y >= h ? -1 : bin[y * w + x];
+      };
+      if (at(0) !== 1) return null;
+      const c = [0, 0, 0, 0, 0];
+      let i = 0;
+      while (at(-i) === 1) { c[2]++; i++; }
+      const back2 = c[2];
+      while (at(-i) === 0) { c[1]++; i++; }
+      if (at(-i) === -1) return null;
+      while (at(-i) === 1) { c[0]++; i++; }
+      i = 1;
+      while (at(i) === 1) { c[2]++; i++; }
+      const fwd2 = c[2] - back2;
+      while (at(i) === 0) { c[3]++; i++; }
+      if (at(i) === -1) return null;
+      while (at(i) === 1) { c[4]++; i++; }
+      if (!ratioOK(c, tol)) return null;
+      return { offset: (fwd2 - (back2 - 1)) / 2, total: c[0] + c[1] + c[2] + c[3] + c[4] };
+    }
+
+    function findFinders(bin, w, h) {
+      const found = [];
+      const consider = (sc, y, xEnd) => {
+        const total = sc[0] + sc[1] + sc[2] + sc[3] + sc[4];
+        let cx = Math.round(xEnd - sc[4] - sc[3] - sc[2] / 2);
+        const v = crossCheck(bin, w, h, cx, y, 0, 1);
+        if (!v || Math.abs(v.total - total) > 0.7 * total) return false;
+        const cy = Math.round(y + v.offset);
+        const hz = crossCheck(bin, w, h, cx, cy, 1, 0);
+        if (!hz) return false;
+        cx = Math.round(cx + hz.offset);
+        if (!crossCheck(bin, w, h, cx, cy, 1, 1, 0.8)) return false;
+        const ms = (hz.total + v.total) / 14;
+        for (const f of found) {
+          if (Math.abs(f.x - cx) <= ms * 2 && Math.abs(f.y - cy) <= ms * 2 && Math.abs(f.ms - ms) <= Math.max(1.5, f.ms * 0.5)) {
+            f.x = (f.x * f.count + cx) / (f.count + 1);
+            f.y = (f.y * f.count + cy) / (f.count + 1);
+            f.ms = (f.ms * f.count + ms) / (f.count + 1);
+            f.count++;
+            return true;
+          }
+        }
+        found.push({ x: cx, y: cy, ms, count: 1 });
+        return true;
+      };
+      for (let y = 0; y < h; y++) {
+        let sc = [0, 0, 0, 0, 0], st = 0;
+        for (let x = 0; x <= w; x++) {
+          const dark = x < w && bin[y * w + x] === 1;
+          if (dark) {
+            if (st & 1) st++;
+            sc[st]++;
+          } else if (st & 1) {
+            sc[st]++;
+          } else if (st === 4) {
+            if (ratioOK(sc) && consider(sc, y, x)) { sc = [0, 0, 0, 0, 0]; st = 0; } else { sc = [sc[2], sc[3], sc[4], 1, 0]; st = 3; }
+          } else {
+            st++;
+            sc[st]++;
+          }
+        }
+      }
+      return found;
+    }
+
+    function orderedTriples(cands) {
+      const pool = cands.slice().sort((a, b) => b.count - a.count).slice(0, 12);
+      const out = [];
+      const d = (p, q) => Math.hypot(p.x - q.x, p.y - q.y);
+      for (let i = 0; i < pool.length; i++) {
+        for (let j = i + 1; j < pool.length; j++) {
+          for (let k = j + 1; k < pool.length; k++) {
+            const t = [pool[i], pool[j], pool[k]];
+            const ms = t.map((p) => p.ms);
+            if (Math.max(...ms) / Math.min(...ms) > 1.7) continue;
+            // The corner opposite the longest side is top-left.
+            const sides = [[d(t[1], t[2]), 0], [d(t[0], t[2]), 1], [d(t[0], t[1]), 2]].sort((a, b) => b[0] - a[0]);
+            const [hyp, a, b] = sides.map((s) => s[0]);
+            if (a < 10 * Math.min(...ms)) continue;
+            const err1 = Math.abs(a - b) / Math.max(a, b);
+            const err2 = Math.abs(hyp - Math.hypot(a, b)) / hyp;
+            if (err1 > 0.35 || err2 > 0.2) continue;
+            const tl = t[sides[0][1]];
+            let [p, q] = t.filter((x) => x !== tl);
+            if ((p.x - tl.x) * (q.y - tl.y) - (p.y - tl.y) * (q.x - tl.x) < 0) [p, q] = [q, p];
+            out.push({ tl, tr: p, bl: q, score: err1 + err2 - Math.min(tl.count, p.count, q.count) * 0.01 });
+          }
+        }
+      }
+      return out.sort((x, y) => x.score - y.score).slice(0, 4);
+    }
+
+    function readGrid(bin, w, h, map, size) {
+      const grid = Array.from({ length: size }, () => new Uint8Array(size));
+      for (let y = 0; y < size; y++) {
+        for (let x = 0; x < size; x++) {
+          const [px, py] = map(x + 0.5, y + 0.5);
+          const ix = Math.floor(px), iy = Math.floor(py);
+          if (ix < 0 || iy < 0 || ix >= w || iy >= h) return null;
+          grid[y][x] = bin[iy * w + ix];
+        }
+      }
+      return grid;
+    }
+
+    /** Looks for the bottom-right alignment pattern, widening the search like standard decoders. */
+    function findAlignments(bin, w, h, tl, tr, bl, size, ms0) {
+      const span = size - 7;
+      const U = [(tr.x - tl.x) / span, (tr.y - tl.y) / span];
+      const V = [(bl.x - tl.x) / span, (bl.y - tl.y) / span];
+      const f = (size - 10) / span;
+      const ex = tl.x + (tr.x - tl.x + bl.x - tl.x) * f;
+      const ey = tl.y + (tr.y - tl.y + bl.y - tl.y) * f;
+      // Rotation- and tilt-tolerant test: dark centre, light ring at ~1 module, dark ring at ~2 modules.
+      const DIRS = Array.from({ length: 12 }, (_, i) => [Math.cos(i * Math.PI / 6), Math.sin(i * Math.PI / 6)]);
+      const dark = (x, y) => {
+        const px = Math.floor(x), py = Math.floor(y);
+        return px < 0 || py < 0 || px >= w || py >= h ? -1 : bin[py * w + px];
+      };
+      const scales = [0.9, 1, 1.15, 1.3].map((k) => k * ms0);
+      const scoreAt = (cx, cy) => {
+        if (dark(cx, cy) !== 1) return 0;
+        let best = 0;
+        for (const sc of scales) {
+          let score = 1;
+          for (const [dx, dy] of DIRS) {
+            if (dark(cx + dx * sc, cy + dy * sc) === 0) score++;
+            if (dark(cx + dx * sc * 1.95, cy + dy * sc * 1.95) === 1) score++;
+          }
+          if (score > best) best = score;
+        }
+        return best;
+      };
+      const found = [];
+      let prev = -1;
+      for (const radius of [4, 8, 14, 20]) {
+        for (let a = -radius; a <= radius; a += 0.35) {
+          for (let b = -radius; b <= radius; b += 0.35) {
+            if (Math.max(Math.abs(a), Math.abs(b)) <= prev) continue;
+            const cx = ex + a * U[0] + b * V[0], cy = ey + a * U[1] + b * V[1];
+            const sc = scoreAt(cx, cy);
+            if (sc >= 23) {
+              // Snap to the centroid of the dark centre square.
+              let sx = 0, sy = 0, n = 0;
+              const rr = ms0 * 0.6;
+              for (let yy = Math.floor(cy - rr); yy <= cy + rr; yy++) {
+                for (let xx = Math.floor(cx - rr); xx <= cx + rr; xx++) {
+                  if (dark(xx + 0.5, yy + 0.5) === 1 && Math.hypot(xx + 0.5 - cx, yy + 0.5 - cy) <= rr) { sx += xx; sy += yy; n++; }
+                }
+              }
+              found.push({ x: n ? sx / n : cx, y: n ? sy / n : cy, sc, d: Math.hypot(a, b) });
+            }
+          }
+        }
+        prev = radius;
+        if (found.some((c) => c.sc === 25)) break;
+      }
+      // Merge neighbours (one real pattern scores at several nearby offsets) and keep the best few.
+      found.sort((p, q) => q.sc - p.sc || p.d - q.d);
+      const picks = [];
+      for (const c of found) {
+        if (picks.some((p) => Math.hypot(p.x - c.x, p.y - c.y) < 2 * Math.hypot(U[0], U[1]))) continue;
+        picks.push(c);
+        if (picks.length === 3) break;
+      }
+      return picks.map((c) => [c.x, c.y]);
+    }
+
+    /** Distance from a finder centre to the outer edge of its dark ring, walking toward (tx, ty). = 3.5 modules. */
+    function edgeDistance(bin, w, h, fx, fy, tx, ty) {
+      const len = Math.hypot(tx - fx, ty - fy);
+      if (!len) return null;
+      const ux = (tx - fx) / len, uy = (ty - fy) / len;
+      let state = 0; // 0 dark core, 1 light ring, 2 dark ring
+      for (let t = 0; t < len; t += 0.5) {
+        const x = Math.floor(fx + ux * t), y = Math.floor(fy + uy * t);
+        if (x < 0 || y < 0 || x >= w || y >= h) return null;
+        const d = bin[y * w + x] === 1;
+        if (state === 0 && !d) state = 1;
+        else if (state === 1 && d) state = 2;
+        else if (state === 2 && !d) return t;
+      }
+      return null;
+    }
+
+    /** Module size measured along the line between two finder centres (works at any angle). */
+    function lineModuleSize(bin, w, h, a, b) {
+      const parts = [
+        edgeDistance(bin, w, h, a.x + 0.5, a.y + 0.5, b.x + 0.5, b.y + 0.5),
+        edgeDistance(bin, w, h, a.x + 0.5, a.y + 0.5, 2 * a.x - b.x + 0.5, 2 * a.y - b.y + 0.5),
+        edgeDistance(bin, w, h, b.x + 0.5, b.y + 0.5, a.x + 0.5, a.y + 0.5),
+        edgeDistance(bin, w, h, b.x + 0.5, b.y + 0.5, 2 * b.x - a.x + 0.5, 2 * b.y - a.y + 0.5),
+      ].filter((v) => v != null);
+      if (!parts.length) return null;
+      return parts.reduce((s, v) => s + v, 0) / parts.length / 3.5;
+    }
+
+    /** Decodes a QR code from RGBA pixels (e.g. a canvas ImageData). Returns text or null. */
+    function decodeImage(rgba, w, h) {
+      const gray = new Uint8Array(w * h);
+      for (let i = 0, j = 0; i < gray.length; i++, j += 4) gray[i] = (rgba[j] * 77 + rgba[j + 1] * 150 + rgba[j + 2] * 29) >> 8;
+      const bin = binarize(gray, w, h);
+      const cands = findFinders(bin, w, h);
+      if (cands.length < 3) return null;
+      for (const { tl, tr, bl } of orderedTriples(cands)) {
+        const msA = lineModuleSize(bin, w, h, tl, tr) || (tl.ms + tr.ms) / 2;
+        const msB = lineModuleSize(bin, w, h, tl, bl) || (tl.ms + bl.ms) / 2;
+        const est = (Math.hypot(tr.x - tl.x, tr.y - tl.y) / msA + Math.hypot(bl.x - tl.x, bl.y - tl.y) / msB) / 2 + 7;
+        const base = Math.round((est - 17) / 4) * 4 + 17;
+        for (const size of [base, base + 4, base - 4, base + 8, base - 8]) {
+          if (size < 21 || size > 177) continue;
+          const src = [[3.5, 3.5], [size - 3.5, 3.5], [3.5, size - 3.5]];
+          const dst = [[tl.x + 0.5, tl.y + 0.5], [tr.x + 0.5, tr.y + 0.5], [bl.x + 0.5, bl.y + 0.5]];
+          const fourth = [];
+          if (size > 21) {
+            findAlignments(bin, w, h, tl, tr, bl, size, (msA + msB) / 2).forEach((al) => fourth.push([[size - 6.5, size - 6.5], [al[0] + 0.5, al[1] + 0.5]]));
+          }
+          fourth.push([[size - 3.5, size - 3.5], [tr.x + bl.x - tl.x + 0.5, tr.y + bl.y - tl.y + 0.5]]);
+          for (const [s4, d4] of fourth) {
+            const map = homography(src.concat([s4]), dst.concat([d4]));
+            if (!map) continue;
+            const grid = readGrid(bin, w, h, map, size);
+            if (!grid) continue;
+            const text = decodeMatrix((x, y) => grid[y][x] === 1, size);
+            if (text != null) return text;
+          }
+        }
+      }
+      return null;
+    }
+
+    return { encode, toSvg, decodeImage, decodeMatrix, homography };
   })();
 
   const Core = {
@@ -872,7 +1359,7 @@
     foundCount, markFound, markNotFound, applyReset, applyRestore, mergeGames, applyImport,
     encodeGame, decodeGame, parseGameLink, parseBackupText, makeBackup,
     computeStats, formatFoundTime, formatDuration,
-    qrEncode: QR.encode, qrSvg: QR.toSvg,
+    qrEncode: QR.encode, qrSvg: QR.toSvg, qrDecodeImage: QR.decodeImage, qrDecodeMatrix: QR.decodeMatrix, qrHomography: QR.homography,
   };
   root.PlateCore = Core;
 
@@ -902,6 +1389,7 @@
     restore: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 108-8 8 8 0 00-5.7 2.3L4 8.6M4 4v4.6h4.6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
     trash: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4.5h6V7M6.5 7l1 13h9l1-13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
     star: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9z" fill="currentColor"/></svg>',
+    scan: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8.5V6a2 2 0 012-2h2.5M15.5 4H18a2 2 0 012 2v2.5M20 15.5V18a2 2 0 01-2 2h-2.5M8.5 20H6a2 2 0 01-2-2v-2.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M8 8h3v3H8zM13 13h3v3h-3zM13 8h3v3h-3zM8 13h3v3H8z" fill="currentColor"/></svg>',
     info: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 11v6M12 7.5v.5" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>',
   };
 
@@ -1739,9 +2227,21 @@
     offerImport(game, 'backup');
   });
 
+  /** One tap: read a game link from the clipboard (iOS shows a "Paste" bubble). Falls back to a text box. */
+  async function pasteGameLink() {
+    try {
+      if (navigator.clipboard && navigator.clipboard.readText) {
+        const text = await navigator.clipboard.readText();
+        const game = parseGameLink(text);
+        if (game) { offerImport(game, 'link'); return; }
+      }
+    } catch (e) { /* permission refused or not supported: use the text box */ }
+    importLinkPrompt();
+  }
+
   async function importLinkPrompt() {
     const r = await showAlert({
-      title: 'Import Game Link',
+      title: 'Paste Game Link',
       message: 'Paste a progress link someone shared with you.',
       input: { placeholder: 'Paste link here', autocapitalize: 'off' },
       buttons: [{ label: 'Cancel', style: 'cancel', value: false }, { label: 'Import', style: 'preferred', value: true }],
@@ -1755,30 +2255,47 @@
     offerImport(game, 'link');
   }
 
-  async function offerImport(incoming, source) {
+  // iPhone Safari tab (not the Home Screen app): the two keep separate games.
+  const inSafariTab = () => navigator.standalone === false &&
+    !(root.matchMedia && root.matchMedia('(display-mode: standalone)').matches);
+
+  async function offerImport(incoming, source, link) {
     Sheet.close();
     const n = foundCount(incoming);
     const cur = foundCount(state.game);
     const what = source === 'backup' ? 'Import this backup?' : 'Import this game?';
     const label = incoming.name ? '“' + incoming.name + '”\n' : '';
+    const handoff = source === 'link' && link && inSafariTab();
+    const note = handoff ? '\n\nThis opened in Safari. If you play from the Home Screen app, choose “Copy for Home Screen App” instead.' : '';
+    const copyBtn = { label: 'Copy for Home Screen App', style: 'default', value: 'copy' };
     let mode = null;
     if (cur === 0) {
       const r = await showAlert({
-        title: what, message: label + n + ' of ' + TOTAL + ' found.',
-        buttons: [{ label: 'Cancel', style: 'cancel', value: null }, { label: 'Import', style: 'preferred', value: 'replace' }],
+        title: what, message: label + n + ' of ' + TOTAL + ' found.' + note,
+        buttons: handoff
+          ? [{ label: 'Import Here in Safari', style: 'default', value: 'replace' }, Object.assign({}, copyBtn, { style: 'preferred' }), { label: 'Cancel', style: 'cancel', value: null }]
+          : [{ label: 'Cancel', style: 'cancel', value: null }, { label: 'Import', style: 'preferred', value: 'replace' }],
       });
       mode = r.value;
     } else {
       const r = await showAlert({
         title: what,
-        message: label + n + ' of ' + TOTAL + ' found.\nYour current game has ' + cur + ' found.',
+        message: label + n + ' of ' + TOTAL + ' found.\nYour current game has ' + cur + ' found.' + note,
         buttons: [
           { label: 'Replace My Game', style: 'destructive', value: 'replace' },
           { label: 'Merge Both Lists', style: 'default', value: 'merge' },
-          { label: 'Cancel', style: 'cancel', value: null },
-        ],
+        ].concat(handoff ? [copyBtn] : [], [{ label: 'Cancel', style: 'cancel', value: null }]),
       });
       mode = r.value;
+    }
+    if (mode === 'copy') {
+      const copied = await copyText(link);
+      await showAlert({
+        title: copied ? 'Link copied' : 'Copy this link',
+        message: (copied ? '' : link + '\n\n') + 'Now open The License Plate Game from your Home Screen and tap ☰ › Paste Game Link.',
+        buttons: [{ label: 'OK', style: 'cancel' }],
+      });
+      return;
     }
     if (!mode) return;
     const before = snapshot();
@@ -1802,7 +2319,7 @@
       await showAlert({ title: "This game link didn't work", message: 'It may have been cut off when it was copied. Ask for the link again.', buttons: [{ label: 'OK', style: 'cancel' }] });
       return;
     }
-    offerImport(game, 'link');
+    offerImport(game, 'link', location.origin + location.pathname + '#game=' + m[1]);
   }
 
   /* ---------- Reset and restore ---------- */
@@ -1885,9 +2402,12 @@
           cell({ action: 'shareApp', icon: 'share', color: 'var(--indigo)', label: 'Share App' }),
           'Share', 'Share Game hands your progress to a passenger. Share App sends a link for a fresh game.') +
         group(
+          cell({ action: 'scan', icon: 'scan', color: 'var(--teal)', label: 'Scan Game Code' }) +
+          cell({ action: 'pasteLink', icon: 'link', color: 'var(--teal)', label: 'Paste Game Link' }),
+          'Join a Game', 'Get someone’s game into this app. Scanning with the regular Camera app opens Safari instead, which keeps a separate game.') +
+        group(
           cell({ action: 'export', icon: 'export', color: 'var(--gray)', label: 'Export Backup' }) +
-          cell({ action: 'import', icon: 'import', color: 'var(--gray)', label: 'Import Backup' }) +
-          cell({ action: 'importLink', icon: 'link', color: 'var(--gray)', label: 'Import Game Link' }),
+          cell({ action: 'import', icon: 'import', color: 'var(--gray)', label: 'Import Backup' }),
           'Backup') +
         group(cell({ action: 'settings', icon: 'gear', color: 'var(--gray)', label: 'Settings', chevron: true })) +
         restore +
@@ -1902,7 +2422,8 @@
       shareApp: shareApp,
       export: exportBackup,
       import: () => fileInput.click(),
-      importLink: importLinkPrompt,
+      scan: () => Scanner.open(),
+      pasteLink: pasteGameLink,
       settings: () => Sheet.push(settingsPage),
       restore: restoreFlow,
       reset: resetFlow,
@@ -1990,8 +2511,8 @@
           '<button type="button" class="btn primary" data-action="share">' + ICON.share + 'Share Link</button>' +
           '<button type="button" class="btn secondary" data-action="copy">' + ICON.link + 'Copy Link</button>' +
         '</div>' +
-        '<p class="group-footer">Your passenger can scan this code with their iPhone Camera, or you can text or AirDrop the link. When they open it, they’ll be asked to import your game.</p>' +
-        '<p class="group-footer">Using the Home Screen app? Copy the link, open the app, then choose Menu › Import Game Link.</p>' +
+        '<p class="group-footer"><strong>Passenger has the app?</strong> They open The License Plate Game from their Home Screen, tap the scan button in the top-left corner, and point it at this code.</p>' +
+        '<p class="group-footer"><strong>Sending a link instead?</strong> They copy the link from Messages, open the app, and tap ☰ › Paste Game Link. Tapping the link itself opens Safari, which keeps a separate game.</p>' +
         '</div>';
     },
     actions: {
@@ -2000,6 +2521,129 @@
     },
   };
 
+  /* ---------- In-app QR scanner ----------
+   * Home Screen web apps can't receive links (iOS opens them in Safari), so the
+   * passenger scans the code from inside the app instead. */
+
+  const Scanner = (function () {
+    const layer = $('scanner');
+    const video = $('scanVideo');
+    const hint = $('scanHint');
+    const HINT = 'On the other phone, open ☰ › Share Game, then fit the code inside the square.';
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    let stream = null, timer = null, running = false, detector = null, lastBad = 0, session = 0;
+
+    async function open() {
+      hidePanel();
+      if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+      Sheet.close();
+      const my = ++session;
+      hint.textContent = HINT;
+      layer.hidden = false;
+      layer.classList.remove('live');
+      docEl.classList.add('modal-open');
+      requestAnimationFrame(() => requestAnimationFrame(() => layer.classList.add('open')));
+      if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { fail('unsupported'); return; }
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 1280 } }, audio: false,
+        });
+      } catch (e) {
+        if (my === session) fail(e && e.name);
+        return;
+      }
+      if (my !== session || layer.hidden) { stopStream(); return; }
+      video.srcObject = stream;
+      try { await video.play(); } catch (e) { /* autoplay is allowed for muted inline video */ }
+      layer.classList.add('live');
+      detector = null;
+      try {
+        if ('BarcodeDetector' in root && (await root.BarcodeDetector.getSupportedFormats()).includes('qr_code')) {
+          detector = new root.BarcodeDetector({ formats: ['qr_code'] });
+        }
+      } catch (e) { detector = null; }
+      running = true;
+      loop(my);
+    }
+
+    async function readFrame() {
+      const vw = video.videoWidth, vh = video.videoHeight;
+      if (!vw || !vh) return null;
+      if (detector) {
+        try {
+          const codes = await detector.detect(video);
+          if (codes.length) return codes[0].rawValue;
+        } catch (e) { detector = null; }
+      }
+      // Use the centre square of the picture (what's inside the on-screen frame, plus margin).
+      const side = Math.min(vw, vh);
+      const S = Math.min(side, 800);
+      canvas.width = canvas.height = S;
+      ctx.drawImage(video, (vw - side) / 2, (vh - side) / 2, side, side, 0, 0, S, S);
+      return Core.qrDecodeImage(ctx.getImageData(0, 0, S, S).data, S, S);
+    }
+
+    async function loop(my) {
+      if (!running || my !== session) return;
+      let text = null;
+      try { text = await readFrame(); } catch (e) { text = null; }
+      if (!running || my !== session) return;
+      if (text != null) {
+        const game = parseGameLink(text);
+        if (game) {
+          layer.classList.add('success');
+          setTimeout(() => { close(); offerImport(game, 'scan'); }, reduceMotion() ? 0 : 280);
+          return;
+        }
+        if (Date.now() - lastBad > 2500) {
+          lastBad = Date.now();
+          hint.textContent = 'That code isn’t a License Plate Game code. Scan the code from ☰ › Share Game.';
+          setTimeout(() => { if (running) hint.textContent = HINT; }, 3500);
+        }
+      }
+      timer = setTimeout(() => loop(my), 90);
+    }
+
+    function stopStream() {
+      running = false;
+      clearTimeout(timer);
+      if (stream) stream.getTracks().forEach((t) => t.stop());
+      stream = null;
+      video.srcObject = null;
+    }
+
+    function close() {
+      session++;
+      stopStream();
+      layer.classList.remove('open', 'live', 'success');
+      docEl.classList.remove('modal-open');
+      setTimeout(() => { if (!layer.classList.contains('open')) layer.hidden = true; }, reduceMotion() ? 0 : 280);
+    }
+
+    async function fail(reason) {
+      close();
+      const denied = reason === 'NotAllowedError' || reason === 'SecurityError';
+      const r = await showAlert({
+        title: denied ? 'Camera access is off' : 'Camera not available',
+        message: denied
+          ? 'To scan a code, allow camera access when the app asks. If you tapped Don’t Allow, close the app fully, reopen it, tap Scan and choose Allow.\n\nYou can also paste a game link instead.'
+          : 'The camera can’t be used here. You can paste a game link instead.',
+        buttons: [{ label: 'Cancel', style: 'cancel', value: false }, { label: 'Paste a Link', style: 'preferred', value: true }],
+      });
+      if (r.value) pasteGameLink();
+    }
+
+    $('scanCancel').addEventListener('click', close);
+    $('scanPaste').addEventListener('click', () => { close(); pasteGameLink(); });
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !layer.hidden) close(); });
+    // Release the camera whenever the app goes to the background.
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'hidden' && !layer.hidden) close(); });
+
+    return { open, close };
+  })();
+
+  $('scanBtn').addEventListener('click', () => Scanner.open());
   $('menuBtn').addEventListener('click', () => { hidePanel(); Sheet.open(menuPage); });
 
   /* ---------- Service worker ---------- */
@@ -2056,5 +2700,5 @@
   }
 
   // Hooks used by the automated browser tests.
-  root.PlateApp = { getState: () => clone(state), resetFlow, Sheet };
+  root.PlateApp = { getState: () => clone(state), resetFlow, Sheet, Scanner };
 })(typeof window !== 'undefined' ? window : globalThis);
