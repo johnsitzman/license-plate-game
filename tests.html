@@ -1,0 +1,413 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>The License Plate Game Tests</title>
+  <style>
+    body { font: 15px/1.4 -apple-system, BlinkMacSystemFont, system-ui, sans-serif; margin: 0; padding: 20px; background: #f2f2f7; color: #000; }
+    h1 { font-size: 28px; margin: 0 0 4px; }
+    #summary { font-weight: 600; margin-bottom: 16px; }
+    #summary.pass { color: #248a3d; } #summary.fail { color: #d70015; }
+    section { background: #fff; border-radius: 12px; padding: 10px 14px; margin-bottom: 12px; }
+    h2 { font-size: 13px; text-transform: uppercase; color: #6c6c70; margin: 4px 0 6px; font-weight: 600; }
+    .t { padding: 3px 0; font-size: 14px; } .t.ok::before { content: "✓ "; color: #248a3d; } .t.bad { color: #d70015; } .t.bad::before { content: "✗ "; }
+    code { font-size: 12px; }
+  </style>
+</head>
+<body>
+  <h1>The License Plate Game Tests</h1>
+  <div id="summary">Running…</div>
+  <div id="out"></div>
+  <script>window.PLATE_TEST_MODE = true;</script>
+  <script src="app.js"></script>
+  <script>
+  (function () {
+    'use strict';
+    const C = window.PlateCore;
+    const out = document.getElementById('out');
+    const results = { passed: 0, failed: 0, failures: [] };
+    let section = null;
+
+    function group(name) {
+      section = document.createElement('section');
+      section.innerHTML = '<h2></h2>';
+      section.firstChild.textContent = name;
+      out.appendChild(section);
+    }
+    function check(name, fn) {
+      const el = document.createElement('div');
+      try {
+        const r = fn();
+        if (r === false) throw new Error('returned false');
+        el.className = 't ok';
+        el.textContent = name;
+        results.passed++;
+      } catch (e) {
+        el.className = 't bad';
+        el.textContent = name + ': ' + (e && e.message);
+        results.failed++;
+        results.failures.push(name + ': ' + (e && e.message));
+      }
+      section.appendChild(el);
+    }
+    function eq(a, b, msg) {
+      const stable = (v) => JSON.stringify(v, (k, x) => (x && typeof x === 'object' && !Array.isArray(x)
+        ? Object.keys(x).sort().reduce((o, key) => { o[key] = x[key]; return o; }, {}) : x));
+      const sa = stable(a), sb = stable(b);
+      if (sa !== sb) throw new Error((msg ? msg + ': ' : '') + 'expected ' + sb + ', got ' + sa);
+    }
+    function ok(v, msg) { if (!v) throw new Error(msg || 'expected truthy'); }
+    function throws(fn, msg) { let t = false; try { fn(); } catch (e) { t = true; } if (!t) throw new Error(msg || 'expected an error'); }
+
+    // In-memory localStorage stand-in (also lets us simulate failures).
+    function memStorage(initial, opts) {
+      const m = new Map(Object.entries(initial || {}));
+      return {
+        getItem(k) { if (opts && opts.throwOnGet) throw new Error('SecurityError'); return m.has(k) ? m.get(k) : null; },
+        setItem(k, v) { if (opts && opts.throwOnSet) throw new Error('QuotaExceededError'); m.set(k, String(v)); },
+        removeItem(k) { m.delete(k); },
+        _map: m,
+      };
+    }
+
+    /* ---------- Plate data ---------- */
+    group('Plate data (all 53)');
+    const EXPECTED = {
+      AL: 'Alabama', AK: 'Alaska', AZ: 'Arizona', AR: 'Arkansas', CA: 'California', CO: 'Colorado', CT: 'Connecticut',
+      DE: 'Delaware', DC: 'District of Columbia', FL: 'Florida', GA: 'Georgia', HI: 'Hawaii', ID: 'Idaho', IL: 'Illinois',
+      IN: 'Indiana', IA: 'Iowa', KS: 'Kansas', KY: 'Kentucky', LA: 'Louisiana', ME: 'Maine', MD: 'Maryland',
+      MA: 'Massachusetts', MI: 'Michigan', MN: 'Minnesota', MS: 'Mississippi', MO: 'Missouri', MT: 'Montana',
+      NE: 'Nebraska', NV: 'Nevada', NH: 'New Hampshire', NJ: 'New Jersey', NM: 'New Mexico', NY: 'New York',
+      NC: 'North Carolina', ND: 'North Dakota', OH: 'Ohio', OK: 'Oklahoma', OR: 'Oregon', PA: 'Pennsylvania',
+      RI: 'Rhode Island', SC: 'South Carolina', SD: 'South Dakota', TN: 'Tennessee', TX: 'Texas', UT: 'Utah',
+      VT: 'Vermont', VA: 'Virginia', WA: 'Washington', WV: 'West Virginia', WI: 'Wisconsin', WY: 'Wyoming',
+      ON: 'Ontario', QC: 'Québec',
+    };
+    check('exactly 53 plates', () => eq(C.PLATES.length, 53));
+    check('every expected abbreviation and name is present', () => {
+      for (const [a, n] of Object.entries(EXPECTED)) {
+        ok(C.PLATE_BY_ABBR[a], 'missing ' + a);
+        eq(C.PLATE_BY_ABBR[a].name, n, a);
+      }
+      eq(Object.keys(EXPECTED).length, 53);
+    });
+    check('no duplicate abbreviations or names', () => {
+      eq(new Set(C.PLATES.map((p) => p.abbr)).size, 53);
+      eq(new Set(C.PLATES.map((p) => p.name)).size, 53);
+    });
+    check('countries: 51 US (incl. DC), 2 Canada (ON, QC)', () => {
+      eq(C.PLATES.filter((p) => p.country === 'US').length, 51);
+      eq(C.PLATES.filter((p) => p.country === 'Canada').map((p) => p.abbr).sort(), ['ON', 'QC']);
+    });
+
+    /* ---------- Name matching ---------- */
+    group('Name matching');
+    const match = (input, abbr) => check('“' + input + '” → ' + abbr, () => eq(C.resolveInput(input), { kind: 'match', abbr }));
+    const ambiguous = (input, list) => check('“' + input + '” is ambiguous → ' + list.join('/'), () => {
+      const r = C.resolveInput(input);
+      eq(r.kind, 'ambiguous');
+      eq(r.abbrs.slice().sort(), list.slice().sort());
+    });
+    const none = (input) => check('“' + input + '” → no match', () => eq(C.resolveInput(input).kind, 'none'));
+
+    // Full names, any case, extra spaces
+    match('Texas', 'TX'); match('texas', 'TX'); match('  NEW YORK ', 'NY'); match('new hampshire', 'NH');
+    match('District of Columbia', 'DC'); match('Washington', 'WA'); match('West Virginia', 'WV'); match('Virginia', 'VA');
+    match('Kansas', 'KS'); match('Arkansas', 'AR'); match('Ontario', 'ON'); match('Rhode Island', 'RI');
+    check('every full name resolves to its own plate', () => {
+      C.PLATES.forEach((p) => eq(C.resolveInput(p.name), { kind: 'match', abbr: p.abbr }, p.name));
+    });
+    // Abbreviations
+    check('every postal abbreviation resolves (upper and lower case)', () => {
+      C.PLATES.forEach((p) => {
+        eq(C.resolveInput(p.abbr), { kind: 'match', abbr: p.abbr }, p.abbr);
+        eq(C.resolveInput(p.abbr.toLowerCase()), { kind: 'match', abbr: p.abbr }, p.abbr.toLowerCase());
+      });
+    });
+    match('D.C.', 'DC'); match('d.c', 'DC'); match('Washington DC', 'DC'); match('Washington, D.C.', 'DC');
+    match('ON', 'ON'); match('QC', 'QC'); match('tx', 'TX');
+    // Nicknames and variants
+    match('Cali', 'CA'); match('Mass', 'MA'); match('Jersey', 'NJ'); match('Penn', 'PA'); match('Calif', 'CA');
+    match('Québec', 'QC'); match('Quebec', 'QC'); match('QUÉBEC', 'QC'); match('Hawaiʻi', 'HI'); match("Hawai'i", 'HI');
+    match('Washington State', 'WA'); match('N Dakota', 'ND'); match('So Carolina', 'SC'); match('Tenn', 'TN');
+    match('newyork', 'NY');
+    // Unique prefixes
+    match('Missis', 'MS'); match('Ohi', 'OH'); match('new y', 'NY'); match('Wyom', 'WY');
+    // Typos
+    match('Missisipi', 'MS'); match('Conneticut', 'CT'); match('Massachusets', 'MA'); match('Pensylvania', 'PA');
+    match('Tennesee', 'TN'); match('Virgina', 'VA'); match('Louisianna', 'LA'); match('Arizonia', 'AZ');
+    match('Texsa', 'TX'); match('Utha', 'UT'); match('Neveda', 'NV'); match('Wisconson', 'WI'); match('Ontairo', 'ON');
+    // Ambiguous input
+    ambiguous('Wash', ['WA', 'DC']); ambiguous('New', ['NH', 'NJ', 'NM', 'NY']); ambiguous('North', ['NC', 'ND']);
+    ambiguous('South', ['SC', 'SD']); ambiguous('Dakota', ['ND', 'SD']); ambiguous('Carolina', ['NC', 'SC']);
+    ambiguous('Miss', ['MS', 'MO']); ambiguous('Ala', ['AL', 'AK']); ambiguous('virg', ['VA', 'WV']);
+    // No match
+    none('xyzzy'); none('Narnia'); none('12345');
+    check('empty input → empty', () => { eq(C.resolveInput('').kind, 'empty'); eq(C.resolveInput('   ').kind, 'empty'); eq(C.resolveInput('...').kind, 'empty'); });
+
+    group('Autocomplete / filter search');
+    check('“new” suggests all four New… states first', () => eq(C.searchPlates('new').slice(0, 4).map((r) => r.abbr).sort(), ['NH', 'NJ', 'NM', 'NY']));
+    check('“mi” includes Michigan, Minnesota, Mississippi, Missouri', () => {
+      const s = C.searchPlates('mi').map((r) => r.abbr);
+      ['MI', 'MN', 'MS', 'MO'].forEach((a) => ok(s.includes(a), a));
+    });
+    check('typo while typing (“Conneti”) still suggests Connecticut', () => eq(C.searchPlates('Conneti')[0].abbr, 'CT'));
+    check('“Kansas” ranks Kansas above Arkansas', () => { const s = C.searchPlates('Kansas').map((r) => r.abbr); ok(s.indexOf('KS') < s.indexOf('AR')); });
+    check('“dakota” finds both Dakotas', () => eq(C.searchPlates('dakota').map((r) => r.abbr).sort(), ['ND', 'SD']));
+    check('empty search → []', () => eq(C.searchPlates(''), []));
+
+    /* ---------- Share link ---------- */
+    group('Share link encode/decode');
+    const sampleGame = {
+      name: 'Florida Road Trip 2026 🚗',
+      startedAt: Date.UTC(2026, 11, 1, 14, 0),
+      found: { TX: Date.UTC(2026, 11, 1, 15, 2), FL: Date.UTC(2026, 11, 2, 9, 30), QC: Date.UTC(2026, 11, 3, 18, 45), DC: Date.UTC(2026, 11, 1, 14, 5) },
+    };
+    check('round-trip preserves plates, timestamps (minute precision), start time and name', () => {
+      const back = C.decodeGame(C.encodeGame(sampleGame));
+      eq(back, sampleGame);
+    });
+    check('round-trip with all 53 found', () => {
+      const g = { name: '', startedAt: null, found: {} };
+      C.PLATES.forEach((p, i) => { g.found[p.abbr] = Date.UTC(2026, 6, 1) + i * 3600000; });
+      const back = C.decodeGame(C.encodeGame(g));
+      eq(Object.keys(back.found).length, 53);
+      eq(back.found, g.found);
+    });
+    check('round-trip of an empty game', () => {
+      const back = C.decodeGame(C.encodeGame({ name: '', startedAt: null, found: {} }));
+      eq(back, { name: '', startedAt: null, found: {} });
+    });
+    check('link is short: 17 plates + name < 120 chars; all 53 < 300 chars', () => {
+      const g = { name: 'Florida Road Trip 2026', startedAt: Date.now() - 864e5 * 3, found: {} };
+      C.PLATES.slice(0, 17).forEach((p, i) => { g.found[p.abbr] = Date.now() - i * 5400000; });
+      const code = C.encodeGame(g);
+      ok(code.length < 120, 'was ' + code.length);
+      C.PLATES.forEach((p, i) => { g.found[p.abbr] = Date.now() - i * 5400000; });
+      ok(C.encodeGame(g).length < 300);
+    });
+    check('code uses only URL-safe characters', () => ok(/^[A-Za-z0-9_-]+$/.test(C.encodeGame(sampleGame))));
+    check('parseGameLink finds the code in a full URL or pasted text', () => {
+      const code = C.encodeGame(sampleGame);
+      eq(C.parseGameLink('https://example.github.io/plates/#game=' + code), sampleGame);
+      eq(C.parseGameLink('Join me! https://x.io/#game=' + code + ' ok'), sampleGame);
+    });
+    check('malformed links fail safely (no crash, returns null / throws cleanly)', () => {
+      eq(C.parseGameLink('https://x.io/#game=%%%'), null);
+      eq(C.parseGameLink('https://x.io/#game=AAAA'), null);
+      eq(C.parseGameLink('no link here'), null);
+      const code = C.encodeGame(sampleGame);
+      eq(C.parseGameLink('#game=' + code.slice(0, code.length - 6)), null);
+      throws(() => C.decodeGame('Zm9v'));
+    });
+
+    /* ---------- Merge ---------- */
+    group('Merge logic');
+    check('union of both lists, keeping the earliest timestamp per plate', () => {
+      const a = { name: 'Mine', startedAt: 1000 * 60000, found: { TX: 2000 * 60000, OH: 5000 * 60000 } };
+      const b = { name: 'Theirs', startedAt: 900 * 60000, found: { OH: 3000 * 60000, ON: 4000 * 60000 } };
+      const m = C.mergeGames(a, b);
+      eq(m.found, { TX: 2000 * 60000, OH: 3000 * 60000, ON: 4000 * 60000 });
+      eq(m.name, 'Mine');
+      eq(m.startedAt, 900 * 60000);
+    });
+    check('takes incoming name when current game has none', () => eq(C.mergeGames({ name: '', found: {} }, { name: 'Trip', found: {} }).name, 'Trip'));
+    check('merge does not modify its inputs', () => {
+      const a = { name: '', startedAt: null, found: { TX: 5 * 60000 } };
+      const b = { name: '', startedAt: null, found: { TX: 1 * 60000 } };
+      C.mergeGames(a, b);
+      eq(a.found.TX, 5 * 60000);
+    });
+    check('applyImport replace keeps a restore snapshot of the old game', () => {
+      const s = C.defaultState();
+      s.game.found = { TX: 1e12 };
+      const next = C.applyImport(s, { name: 'X', startedAt: null, found: { OH: 2e12 } }, 'replace', 3e12);
+      eq(next.game.found, { OH: 2e12 });
+      eq(next.restore.game.found, { TX: 1e12 });
+    });
+
+    /* ---------- Reset flow ---------- */
+    group('Reset and restore');
+    check('reset clears found plates, keeps settings and name, saves a restore snapshot', () => {
+      let s = C.defaultState();
+      s.settings.appearance = 'dark';
+      s.game.name = 'Trip';
+      s = C.markFound(s, 'TX', 1e12);
+      s = C.markFound(s, 'OH', 1.1e12);
+      const r = C.applyReset(s, 2e12);
+      eq(r.game.found, {});
+      eq(r.game.startedAt, null);
+      eq(r.game.name, 'Trip');
+      eq(r.settings.appearance, 'dark');
+      eq(Object.keys(r.restore.game.found).sort(), ['OH', 'TX']);
+      eq(Object.keys(s.game.found).length, 2, 'original state untouched');
+    });
+    check('restore brings the old game back and clears the snapshot', () => {
+      let s = C.markFound(C.defaultState(), 'TX', 1e12);
+      s = C.applyReset(s, 2e12);
+      const r = C.applyRestore(s);
+      eq(r.game.found, { TX: 1e12 });
+      eq(r.restore, null);
+    });
+    check('finding a new plate removes the restore snapshot', () => {
+      let s = C.markFound(C.defaultState(), 'TX', 1e12);
+      s = C.applyReset(s, 2e12);
+      ok(s.restore);
+      s = C.markFound(s, 'OH', 3e12);
+      eq(s.restore, null);
+    });
+    check('resetting an empty game keeps an earlier snapshot', () => {
+      let s = C.markFound(C.defaultState(), 'TX', 1e12);
+      s = C.applyReset(s, 2e12);
+      s = C.applyReset(s, 3e12);
+      eq(s.restore.game.found, { TX: 1e12 });
+    });
+    check('markFound on an already-found plate changes nothing', () => {
+      const s = C.markFound(C.defaultState(), 'OH', 1e12);
+      const again = C.markFound(s, 'OH', 2e12);
+      ok(again === s);
+      eq(again.game.found.OH, 1e12);
+    });
+    check('first find sets the game start time; un-find removes the plate', () => {
+      let s = C.markFound(C.defaultState(), 'OH', 1e12);
+      eq(s.game.startedAt, 1e12);
+      s = C.markNotFound(s, 'OH');
+      eq(s.game.found, {});
+    });
+
+    /* ---------- Save / load ---------- */
+    group('Save and load (including bad data)');
+    check('save then load round-trips the whole state', () => {
+      const st = memStorage();
+      let s = C.markFound(C.defaultState(), 'QC', 1e12);
+      s.ui.foundCollapsed = true;
+      s.settings.foundSort = 'recent';
+      ok(C.saveState(st, s));
+      const r = C.loadState(st);
+      eq(r.status, 'ok');
+      eq(r.state, s);
+    });
+    check('saved data carries a schema version', () => {
+      const st = memStorage();
+      C.saveState(st, C.defaultState());
+      eq(JSON.parse(st.getItem(C.STORAGE_KEY)).schema, C.SCHEMA_VERSION);
+    });
+    check('missing value → fresh game, status "new"', () => {
+      const r = C.loadState(memStorage());
+      eq(r.status, 'new');
+      eq(r.state, C.defaultState());
+    });
+    check('corrupted JSON → fresh game, raw data kept aside, no crash', () => {
+      const st = memStorage({ [C.STORAGE_KEY]: '{"schema":1,"game":{"found":{"TX":12' });
+      const r = C.loadState(st);
+      eq(r.status, 'recovered');
+      eq(r.state.game.found, {});
+      ok(st.getItem(C.STORAGE_KEY + '.corrupt').startsWith('{"schema"'));
+    });
+    check('wrong types (null, number, array, string) → recovered', () => {
+      ['null', '42', '[]', '"hello"', 'undefined', ''].forEach((raw) => {
+        const r = C.loadState(memStorage({ [C.STORAGE_KEY]: raw }));
+        eq(r.status, 'recovered', raw);
+      });
+    });
+    check('partially bad data is cleaned, good parts kept', () => {
+      const raw = JSON.stringify({
+        schema: 1,
+        game: { name: 42, startedAt: 'yesterday', found: { TX: 1e12, ZZ: 1e12, oh: 1.1e12, NY: 'soon', CA: -5 } },
+        settings: { appearance: 'purple', foundSort: 'recent' },
+        ui: null,
+        restore: 'nope',
+      });
+      const r = C.loadState(memStorage({ [C.STORAGE_KEY]: raw }));
+      eq(r.status, 'ok');
+      eq(r.state.game, { name: '', startedAt: null, found: { TX: 1e12, OH: 1.1e12 } });
+      eq(r.state.settings, { appearance: 'system', foundSort: 'recent' });
+      eq(r.state.restore, null);
+    });
+    check('unversioned (schema 0) data is migrated without losing progress', () => {
+      const raw = JSON.stringify({ name: 'Old Trip', found: { TX: 1e12, ON: 1.2e12 } });
+      const r = C.loadState(memStorage({ [C.STORAGE_KEY]: raw }));
+      eq(r.status, 'ok');
+      eq(r.state.schema, C.SCHEMA_VERSION);
+      eq(r.state.game.name, 'Old Trip');
+      eq(r.state.game.found, { TX: 1e12, ON: 1.2e12 });
+    });
+    check('storage that throws on read → fresh game, status "unavailable"', () => {
+      const r = C.loadState(memStorage({}, { throwOnGet: true }));
+      eq(r.status, 'unavailable');
+    });
+    check('storage that throws on write (full / private mode) → saveState returns false', () => {
+      eq(C.saveState(memStorage({}, { throwOnSet: true }), C.defaultState()), false);
+      eq(C.saveState(null, C.defaultState()), false);
+    });
+    check('real localStorage round-trip', () => {
+      const key = C.STORAGE_KEY;
+      const prev = localStorage.getItem(key);
+      try {
+        ok(C.saveState(localStorage, C.markFound(C.defaultState(), 'ME', 1e12)));
+        eq(C.loadState(localStorage).state.game.found, { ME: 1e12 });
+      } finally {
+        if (prev == null) localStorage.removeItem(key); else localStorage.setItem(key, prev);
+      }
+    });
+
+    group('Backup files');
+    check('export → import round-trip', () => {
+      const s = C.markFound(C.defaultState(), 'WY', 1e12);
+      s.game.name = 'Trip';
+      const back = C.parseBackupText(JSON.stringify(C.makeBackup(s, 2e12)));
+      eq(back, s.game);
+    });
+    check('bad backup files give a readable error', () => {
+      throws(() => C.parseBackupText(''));
+      throws(() => C.parseBackupText('{nope'));
+      throws(() => C.parseBackupText('{"hello":1}'));
+      throws(() => C.parseBackupText('random words'));
+    });
+
+    /* ---------- Stats / formatting ---------- */
+    group('Statistics and formatting');
+    check('computeStats counts, first/latest, today, US vs Canada', () => {
+      const now = new Date(2026, 11, 10, 15, 0).getTime();
+      const g = { name: '', startedAt: new Date(2026, 11, 8, 9, 0).getTime(), found: {
+        TX: new Date(2026, 11, 8, 10, 0).getTime(), ON: new Date(2026, 11, 10, 9, 0).getTime(), OH: new Date(2026, 11, 10, 14, 14).getTime() } };
+      const s = C.computeStats(g, now);
+      eq([s.found, s.percent, s.today, s.us, s.canada, s.first.abbr, s.latest.abbr], [3, 6, 2, 2, 1, 'TX', 'OH']);
+      eq(s.runningMs, now - g.startedAt);
+    });
+    check('formatFoundTime: Today / Yesterday / date', () => {
+      const now = new Date(2026, 11, 10, 15, 0).getTime();
+      ok(C.formatFoundTime(new Date(2026, 11, 10, 14, 14).getTime(), now).startsWith('Today '));
+      ok(C.formatFoundTime(new Date(2026, 11, 9, 9, 2).getTime(), now).startsWith('Yesterday '));
+      const d = C.formatFoundTime(new Date(2026, 11, 8, 9, 2).getTime(), now);
+      ok(!/Today|Yesterday/.test(d) && /8/.test(d), d);
+      ok(/2025/.test(C.formatFoundTime(new Date(2025, 11, 8).getTime(), now)));
+    });
+    check('formatDuration', () => {
+      eq(C.formatDuration(30e3), 'Just started');
+      eq(C.formatDuration(12 * 60e3), '12 min');
+      eq(C.formatDuration(135 * 60e3), '2 hr 15 min');
+      eq(C.formatDuration((3 * 1440 + 4 * 60) * 60e3), '3 days, 4 hr');
+    });
+
+    group('QR code generator');
+    check('produces a valid-size matrix with finder patterns', () => {
+      const q = C.qrEncode('https://example.com/#game=AQAAAAAAAAA', 'M');
+      eq(q.size, q.version * 4 + 17);
+      // Top-left finder: dark ring, light ring, dark 3x3 centre
+      eq([q.modules[0][0], q.modules[1][1], q.modules[3][3], q.modules[0][6], q.modules[1][5]], [true, false, true, true, false]);
+    });
+    check('long links pick a larger version', () => {
+      ok(C.qrEncode('x'.repeat(300), 'M').version > C.qrEncode('x'.repeat(20), 'M').version);
+    });
+    check('qrSvg returns an SVG string', () => ok(C.qrSvg('hello').startsWith('<svg')));
+
+    const summary = document.getElementById('summary');
+    summary.textContent = results.failed ? results.failed + ' failed, ' + results.passed + ' passed' : 'All ' + results.passed + ' tests passed';
+    summary.className = results.failed ? 'fail' : 'pass';
+    window.__testResults = results;
+  })();
+  </script>
+</body>
+</html>

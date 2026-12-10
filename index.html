@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>The License Plate Game</title>
+  <meta name="description" content="A license plate spotting game for road trips. Works offline.">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#f2f2f7" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="Plate Game">
+  <!-- "default" lets iOS pick dark or light status bar text to match the page in both modes. -->
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="format-detection" content="telephone=no">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="icon" href="favicon-32.png" sizes="32x32" type="image/png">
+  <link rel="apple-touch-icon" href="apple-touch-icon.png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div id="app">
+    <header class="navbar" id="navbar">
+      <div class="nav-side"></div>
+      <div class="nav-center" aria-hidden="true">
+        <div class="nav-title" id="navTitle">The License Plate Game</div>
+        <div class="nav-sub" id="navSub">0 of 53</div>
+      </div>
+      <div class="nav-side right">
+        <button type="button" class="icon-btn" id="menuBtn" aria-label="Menu" aria-haspopup="dialog">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
+        </button>
+      </div>
+    </header>
+
+    <main>
+      <section class="hero" id="hero">
+        <div class="hero-text">
+          <p class="eyebrow" id="heroEyebrow" hidden>The License Plate Game</p>
+          <h1 class="large-title" id="largeTitle">The License Plate Game</h1>
+        </div>
+        <div class="progress" id="progress" role="progressbar" aria-label="Plates found" aria-valuemin="0" aria-valuemax="53" aria-valuenow="0">
+          <svg class="ring" viewBox="0 0 44 44" aria-hidden="true">
+            <circle class="ring-track" cx="22" cy="22" r="18"/>
+            <circle class="ring-fill" id="progressRing" cx="22" cy="22" r="18"/>
+          </svg>
+          <div class="progress-text">
+            <span class="progress-main"><strong id="progressCount">0</strong> of 53</span>
+            <span class="progress-pct" id="progressPct">0%</span>
+          </div>
+        </div>
+      </section>
+
+      <div class="search-wrap" id="searchWrap">
+        <form id="quickAdd" class="quick-add" autocomplete="off" role="search" action="#">
+          <div class="search-field">
+            <svg class="search-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="currentColor" stroke-width="2.2"/><path d="M15.5 15.5L20 20" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
+            <input id="quickInput" type="text" inputmode="text" placeholder="Type a state you spotted"
+                   autocomplete="off" autocorrect="off" autocapitalize="words" spellcheck="false" enterkeyhint="done"
+                   aria-label="Type a state or province to mark it found" role="combobox"
+                   aria-autocomplete="list" aria-controls="suggestions" aria-expanded="false">
+            <button type="button" class="clear-btn" id="clearBtn" aria-label="Clear" hidden>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="currentColor"/><path d="M9 9l6 6M15 9l-6 6" stroke="var(--clear-x)" stroke-width="2" stroke-linecap="round"/></svg>
+            </button>
+          </div>
+          <ul class="suggestions" id="suggestions" role="listbox" aria-label="Suggestions" hidden></ul>
+        </form>
+      </div>
+
+      <section class="list-section" id="lookingSection" aria-labelledby="lookingHeader">
+        <h2 class="section-header flip" id="lookingHeader"><span>Still Looking</span><span class="count" id="lookingCount"></span></h2>
+        <ul class="group" id="lookingList"></ul>
+        <p class="empty-note" id="lookingEmpty" hidden></p>
+      </section>
+
+      <section class="list-section" id="foundSection">
+        <h2 class="section-header-wrap flip">
+          <button type="button" class="section-header toggle" id="foundToggle" aria-expanded="true" aria-controls="foundList">
+            <span>Found</span><span class="count" id="foundCount"></span>
+            <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+        </h2>
+        <ul class="group found-group" id="foundList"></ul>
+        <p class="empty-note" id="foundEmpty" hidden></p>
+      </section>
+
+      <p class="footer-note flip">Progress saves automatically on this device.</p>
+    </main>
+  </div>
+
+  <div class="toasts" id="toasts" aria-live="polite"></div>
+
+  <div class="sheet-layer" id="sheetLayer" hidden>
+    <div class="sheet-backdrop"></div>
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
+      <div class="sheet-head">
+        <div class="sheet-grabber" aria-hidden="true"></div>
+        <div class="sheet-nav">
+          <button type="button" class="sheet-back" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg><span>Back</span>
+          </button>
+          <h2 class="sheet-title" id="sheetTitle"></h2>
+          <button type="button" class="sheet-done">Done</button>
+        </div>
+      </div>
+      <div class="sheet-pages"></div>
+    </div>
+  </div>
+
+  <div class="alert-layer" id="alertLayer" hidden></div>
+  <canvas class="confetti" id="confetti" hidden aria-hidden="true"></canvas>
+  <input type="file" id="fileInput" accept=".json,application/json,text/plain" hidden>
+
+  <noscript><p style="padding:24px">The License Plate Game needs JavaScript turned on.</p></noscript>
+  <script src="app.js" defer></script>
+</body>
+</html>
