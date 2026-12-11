@@ -126,6 +126,7 @@
   </div>
 
   <div class="map-layer" id="mapLayer" role="dialog" aria-modal="true" aria-labelledby="mapTitle" hidden>
+    <div class="gl-map" id="glMap"></div>
     <svg class="map-svg" id="mapSvg" aria-hidden="true">
       <g id="mapWorld"><path class="route" id="mapRoute" d=""/></g>
       <g id="mapOverlay"></g>
@@ -137,11 +138,36 @@
     </div>
     <button type="button" class="map-chip" id="mapChip"></button>
     <div class="map-controls">
+      <div class="map-ctl-group">
       <button type="button" class="map-ctl" id="mapLocate" aria-label="Show my location">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20.5 3.5L3.5 11l7.5 2 2 7.5z" fill="currentColor"/></svg>
       </button>
       <button type="button" class="map-ctl" id="mapFit" aria-label="Show all finds">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9V4h5M15 4h5v5M20 15v5h-5M9 20H4v-5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>      </div>
+      <div class="map-ctl-group gl-only">
+      <button type="button" class="map-ctl" id="glSat" aria-label="Satellite view" aria-pressed="false">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l9 5-9 5-9-5 9-5z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="M3 12.5l9 5 9-5M3 16.5l9 5 9-5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/></svg>
+      </button>
+      <button type="button" class="map-ctl" id="gl3d" aria-label="3D view" aria-pressed="false"><span class="ctl-text">3D</span></button>
+      <button type="button" class="map-ctl" id="glPlay" aria-label="Play back the trip">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5z" fill="currentColor" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>
+      </button>
+      <button type="button" class="map-ctl" id="glOffline" aria-label="Offline maps">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m-4.5-4.5L12 15l4.5-4.5M5 19.5h14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      </button>
+      </div>
+    </div>
+    <div class="play-pop" id="playPop" hidden></div>
+    <div class="play-bar" id="playBar" hidden>
+      <button type="button" class="play-btn" id="playToggle" aria-label="Pause"></button>
+      <div class="play-mid">
+        <div class="play-info"><span id="playWhen"></span><span id="playCount"></span></div>
+        <input type="range" id="playSlider" min="0" max="1000" value="0" aria-label="Trip position">
+      </div>
+      <button type="button" class="play-speed" id="playSpeed" aria-label="Playback speed">1×</button>
+      <button type="button" class="play-close" id="playClose" aria-label="Stop playback">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>
       </button>
     </div>
     <div class="map-card" id="mapCard" hidden></div>

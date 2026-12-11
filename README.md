@@ -9,8 +9,10 @@ dependencies, no build step.
 | `index.html` | App shell and iOS meta tags |
 | `styles.css` | iOS-style design, light/dark mode, safe areas |
 | `app.js` | All logic: plate data, name matching, storage, sharing, QR codes, location, maps, recap, UI |
-| `mapdata.js` | Offline map: state/province outlines, lakes and ~1,000 cities, from Natural Earth (public domain) |
-| `sw.js` | Service worker: caches everything for offline use |
+| `mapdata.js` | Built-in outline map: state/province outlines, lakes and ~1,000 cities, from Natural Earth (public domain). Used when the street map can't load. |
+| `maplibre-gl.mjs`, `maplibre-gl-worker.mjs`, `maplibre-gl.css` | MapLibre GL JS 6.22.0, the open-source library that draws the street map (BSD-3-Clause, see `maplibre-LICENSE.txt`) |
+| `maplibre-LICENSE.txt` | MapLibre's license |
+| `sw.js` | Service worker: caches the app for offline use, plus map tiles (saved areas, recent tiles, aerial photos) |
 | `manifest.webmanifest` | Install metadata (standalone display, icons) |
 | `icon*.png`, `apple-touch-icon.png`, `favicon-32.png` | App icons (SVG source plus PNG renders) |
 | `tests.html` | Open in a browser to run the test suite |
@@ -26,3 +28,9 @@ Saved data carries a `schema` number. If you change the data shape, increase
 is upgraded instead of wiped.
 
 **Never reorder `PLATE_DATA`**: share links refer to plates by position.
+
+## Map sources
+
+- **Street map:** [OpenFreeMap](https://openfreemap.org) vector tiles (free, no key), map data © OpenStreetMap contributors, © OpenMapTiles. Styles: Liberty (light) and Dark (recoloured in app.js).
+- **Satellite:** USGS The National Map, USGSImageryOnly (US government work, public domain). Online only; US coverage.
+- **Offline Maps** follows OpenFreeMap's terms: each download is at most 3,000 tiles and 50 MB, at most 4 requests at a time, and each part is started by a tap. Browsers don't let a web page set its own User-Agent, so requests identify the app by its address (Origin/Referer) instead.

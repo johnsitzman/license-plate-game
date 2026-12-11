@@ -672,6 +672,51 @@
     });
     check('busiest hour label', () => { eq(C.formatHourRange(14), '2–3 PM'); eq(C.formatHourRange(23), '11 PM–12 AM'); eq(C.formatHourRange(11), '11 AM–12 PM'); eq(C.formatHourRange(0), '12–1 AM'); });
 
+
+    group('Stops, drives and timeline');
+    // Drive 8 points (1 km apart, 1 min apart = 60 km/h), park 40 min, drive again, then park overnight.
+    const tripGame = () => {
+      const t0 = new Date(2026, 11, 5, 9, 0).getTime();
+      const tr = []; let t = t0, lat = 33.0;
+      for (let i = 0; i < 8; i++) { tr.push([t, +lat.toFixed(4), -84]); t += 60000; lat -= 0.009; }
+      t += 40 * 60000; lat += 0.009; tr.push([t, +lat.toFixed(4), -84]); // parked 40 min
+      for (let i = 0; i < 6; i++) { t += 45000; lat -= 0.009; tr.push([t, +lat.toFixed(4), -84]); } // 72 km/h
+      t += 23 * 36e5; tr.push([t, +lat.toFixed(4), -84.0005]); // overnight
+      t += 60000; tr.push([t, +(lat - 0.009).toFixed(4), -84]);
+      return C.sanitizeGame({ startedAt: t0, track: tr, found: { OH: t0 + 3 * 60000, TX: t0 + 10 * 60000 + 40 * 60000, GA: t0 + 3 * 36e5 }, locs: { OH: { lat: 32.98, lon: -84 } } });
+    };
+    check('finds stops and labels them', () => {
+      const a = C.analyzeTrip(tripGame());
+      eq(a.stops.map((s) => s.kind), ['long', 'overnight']);
+      ok(Math.abs(a.stops[0].ms - 41 * 60000) < 1000, a.stops[0].ms);
+    });
+    check('drives: distance, average and top speed', () => {
+      const a = C.analyzeTrip(tripGame());
+      ok(a.drives.length >= 2, a.drives.length);
+      ok(a.drives[0].km > 6.5 && a.drives[0].km < 9, a.drives[0].km);
+      ok(Math.abs(a.drives[0].avgKmh - 60) < 15, a.drives[0].avgKmh);
+      ok(a.topKmh > 74 && a.topKmh < 86, a.topKmh); // second drive: 1 km every 45 s = 80 km/h
+    });
+    check('timeline groups by day and puts plates in their drive or stop', () => {
+      const tl = C.buildTimeline(tripGame());
+      ok(tl.days.length === 2, tl.days.length);
+      const all = tl.days.flatMap((d) => d.items.flatMap((i) => i.plates));
+      eq(all.slice().sort(), ['GA', 'OH', 'TX'], 'every plate appears once');
+      eq(tl.days[0].items[0].type, 'drive');
+      ok(tl.days[0].items[0].plates.includes('OH'));
+    });
+    check('app closed overnight a few miles from the hotel still counts as a stop', () => {
+      const t0 = new Date(2026, 11, 5, 18, 0).getTime();
+      const g = C.sanitizeGame({ track: [[t0, 31.40, -83.50], [t0 + 6e4, 31.39, -83.50], [t0 + 14 * 36e5, 31.33, -83.50], [t0 + 14 * 36e5 + 6e4, 31.32, -83.50]] });
+      const a = C.analyzeTrip(g);
+      eq(a.stops.map((s) => s.kind), ['overnight']);
+      ok(a.drivingMs < 5 * 60000, 'overnight is not driving time');
+    });
+    check('empty game → empty timeline, no crash', () => {
+      const tl = C.buildTimeline(C.sanitizeGame({}));
+      eq(tl.days, []); eq(tl.analysis.topKmh, null);
+    });
+
     const summary = document.getElementById('summary');
     summary.textContent = results.failed ? results.failed + ' failed, ' + results.passed + ' passed' : 'All ' + results.passed + ' tests passed';
     summary.className = results.failed ? 'fail' : 'pass';

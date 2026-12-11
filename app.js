@@ -15,7 +15,7 @@
    * 1. CORE
    * ===================================================================== */
 
-  const APP_VERSION = '1.2.0';
+  const APP_VERSION = '1.3.0';
   const SCHEMA_VERSION = 2;
   const STORAGE_KEY = 'plateSpotter.state';
   const MILESTONES = [10, 25, 50];
@@ -1145,6 +1145,100 @@
     };
   }
 
+  /** Splits the route into drives and stops (gas, food, overnight). Uses only the GPS points. */
+  function analyzeTrip(game) {
+    // The recorded route is steadier than find locations (two fixes seconds apart can look like a burst of speed).
+    const pts = game.track.length >= 2 ? game.track.map((p) => ({ t: p[0], lat: p[1], lon: p[2] })) : routePoints(game);
+    const stops = [], drives = [];
+    if (pts.length < 2) return { stops, drives, topKmh: null, avgKmh: null, drivingMs: 0 };
+    const isJump = (a, b) => {
+      const d = distanceKm(a.lon, a.lat, b.lon, b.lat);
+      const h = Math.max(1 / 60, (b.t - a.t) / 36e5);
+      return d > 5 && d / h > 250;
+    };
+    // A stop: the next point is 12+ minutes later but barely moved (parked, or the app was closed while parked).
+    let cur = null;
+    for (let i = 1; i < pts.length; i++) {
+      const a = pts[i - 1], b = pts[i];
+      const km = distanceKm(a.lon, a.lat, b.lon, b.lat);
+      const dt = b.t - a.t;
+      // Parked (barely moved), or the app was closed for a while and you moved only a little (to the hotel, say).
+      const still = dt >= 12 * 60000 && (km <= 1.5 || (dt >= 45 * 60000 && km / (dt / 36e5) < 20));
+      if (still) {
+        if (cur && cur.endIdx === i - 1) { cur.end = b.t; cur.endIdx = i; } else { cur = { start: a.t, end: b.t, lat: a.lat, lon: a.lon, startIdx: i - 1, endIdx: i }; stops.push(cur); }
+      }
+    }
+    stops.forEach((s) => {
+      const ms = s.end - s.start;
+      const h0 = new Date(s.start).getHours(), crossesNight = !sameDay(s.start, s.end) || h0 >= 21 || h0 < 5;
+      s.ms = ms;
+      s.kind = ms >= 5 * 36e5 || (crossesNight && ms >= 3 * 36e5) ? 'overnight' : ms >= 35 * 60000 ? 'long' : 'short';
+    });
+    // Drives: the stretches between stops.
+    let from = 0;
+    const cut = stops.map((s) => [s.startIdx, s.endIdx]).concat([[pts.length - 1, pts.length - 1]]);
+    cut.forEach(([si, ei]) => {
+      if (si > from) {
+        const seg = pts.slice(from, si + 1);
+        let km = 0, moving = 0, top = 0;
+        for (let i = 1; i < seg.length; i++) {
+          const a = seg[i - 1], b = seg[i];
+          if (isJump(a, b)) continue;
+          const d = distanceKm(a.lon, a.lat, b.lon, b.lat);
+          km += d;
+          moving += b.t - a.t;
+        }
+        // Top speed over any stretch of 2+ km (smooths out GPS jitter).
+        let j = 0, acc = 0;
+        const step = [];
+        for (let i = 1; i < seg.length; i++) step.push(isJump(seg[i - 1], seg[i]) ? null : distanceKm(seg[i - 1].lon, seg[i - 1].lat, seg[i].lon, seg[i].lat));
+        for (let i = 0; i < step.length; i++) {
+          if (step[i] == null) { j = i + 1; acc = 0; continue; }
+          acc += step[i];
+          while (acc - step[j] >= 2 && j < i) { acc -= step[j]; j++; }
+          const dt = (seg[i + 1].t - seg[j].t) / 36e5;
+          if (acc >= 2 && dt >= 1 / 60) top = Math.max(top, acc / dt);
+        }
+        if (km >= 0.5 && moving > 0) {
+          drives.push({ start: seg[0].t, end: seg[seg.length - 1].t, km, ms: moving, avgKmh: km / (moving / 36e5), topKmh: top ? Math.min(top, 200) : null,
+            from: { lat: seg[0].lat, lon: seg[0].lon }, to: { lat: seg[seg.length - 1].lat, lon: seg[seg.length - 1].lon } });
+        }
+      }
+      from = ei;
+    });
+    stops.forEach((s) => { delete s.startIdx; delete s.endIdx; });
+    const drivingMs = drives.reduce((a, d) => a + d.ms, 0);
+    const totalKm = drives.reduce((a, d) => a + d.km, 0);
+    const tops = drives.map((d) => d.topKmh).filter((v) => v);
+    return { stops, drives, drivingMs, topKmh: tops.length ? Math.max(...tops) : null, avgKmh: drivingMs ? totalKm / (drivingMs / 36e5) : null };
+  }
+
+  /** Day-by-day timeline: drives, stops and the plates found during each. */
+  function buildTimeline(game) {
+    const a = analyzeTrip(game);
+    const finds = describeFinds(game);
+    const items = a.drives.map((d) => Object.assign({ type: 'drive' }, d)).concat(a.stops.map((s) => Object.assign({ type: 'stop' }, s)));
+    items.sort((x, y) => x.start - y.start);
+    const used = new Set();
+    items.forEach((it) => {
+      it.plates = finds.filter((f) => !used.has(f.abbr) && f.ts >= it.start - 60000 && f.ts <= it.end + 60000).map((f) => f.abbr);
+      it.plates.forEach((x) => used.add(x));
+    });
+    // Plates found with no route around them (location off, or the app opened just to log one).
+    finds.filter((f) => !used.has(f.abbr)).forEach((f) => items.push({ type: 'find', start: f.ts, end: f.ts, plates: [f.abbr] }));
+    items.sort((x, y) => x.start - y.start);
+    const days = [];
+    items.forEach((it) => {
+      const k = dayKey(it.start);
+      let d = days[days.length - 1];
+      if (!d || d.key !== k) { d = { key: k, ts: it.start, items: [], km: 0, plates: 0 }; days.push(d); }
+      d.items.push(it);
+      if (it.type === 'drive') d.km += it.km;
+      d.plates += it.plates.length;
+    });
+    return { days, analysis: a };
+  }
+
   function formatDistance(km, units) {
     if (km == null) return '—';
     const v = units === 'km' ? km : km * 0.621371;
@@ -1914,7 +2008,7 @@
     encodeGame, decodeGame, parseGameLink, parseBackupText, makeBackup,
     computeStats, formatFoundTime, formatDuration,
     newId, sanitizeLoc, setFindLocation, allGames, gameById, newGame, switchGame, deleteGame, renameGame, finishGame, resumeGame,
-    addGames, addTrackPoint, distanceKm, parseBackup, describeFinds, computeRecap, routeDistanceKm, formatDistance, formatHourRange, Geo,
+    addGames, addTrackPoint, distanceKm, analyzeTrip, buildTimeline, parseBackup, describeFinds, computeRecap, routeDistanceKm, formatDistance, formatHourRange, Geo,
     qrEncode: QR.encode, qrSvg: QR.toSvg, qrDecodeImage: QR.decodeImage, qrDecodeMatrix: QR.decodeMatrix, qrHomography: QR.homography,
   };
   root.PlateCore = Core;
@@ -1950,10 +2044,17 @@
     close: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>',
     chevronLeft: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
     plus: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/></svg>',
+    pause: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6.5" y="5" width="4" height="14" rx="1.2" fill="currentColor"/><rect x="13.5" y="5" width="4" height="14" rx="1.2" fill="currentColor"/></svg>',
+    satellite: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l9 5-9 5-9-5 9-5z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="M3 12.5l9 5 9-5M3 16.5l9 5 9-5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/></svg>',
+    cube: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.8l8 4.4v9.6l-8 4.4-8-4.4V7.2z M4 7.2l8 4.4 8-4.4 M12 11.6v9.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>',
+    download: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4v11m-4.5-4.5L12 15l4.5-4.5M5 19.5h14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/></svg>',
     play: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5z" fill="currentColor"/></svg>',
     trophy: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 4h10v5a5 5 0 01-10 0zM7 6H4v1.5A3.5 3.5 0 007.5 11M17 6h3v1.5a3.5 3.5 0 01-3.5 3.5M12 14v3M8 20h8M9.5 17h5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
     flag: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 21V4M5 4h12l-2.5 4L17 12H5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
     games: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="7" height="7" rx="1.6" fill="none" stroke="currentColor" stroke-width="2"/><rect x="13" y="4" width="7" height="7" rx="1.6" fill="none" stroke="currentColor" stroke-width="2"/><rect x="4" y="13" width="7" height="7" rx="1.6" fill="none" stroke="currentColor" stroke-width="2"/><rect x="13" y="13" width="7" height="7" rx="1.6" fill="none" stroke="currentColor" stroke-width="2"/></svg>',
+    car: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 16.5V12l1.8-4.6A2 2 0 018.7 6h6.6a2 2 0 011.9 1.4L19 12v4.5M5 16.5h14M5 16.5V19h3v-2.5M19 16.5V19h-3v-2.5M5 12h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><circle cx="8" cy="14.2" r="1.1" fill="currentColor"/><circle cx="16" cy="14.2" r="1.1" fill="currentColor"/></svg>',
+    moon: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.5 14.5A7.5 7.5 0 019.5 4.5a7.5 7.5 0 1010 10z" fill="currentColor"/></svg>',
+    cup: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 9h11v5a5 5 0 01-5 5h-1a5 5 0 01-5-5zM16 10h1.5a2.5 2.5 0 010 5H16M8 3.5c0 1.5 1.5 1.5 1.5 3M12 3.5c0 1.5 1.5 1.5 1.5 3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
     pin: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21s-6.5-6.2-6.5-11a6.5 6.5 0 0113 0c0 4.8-6.5 11-6.5 11z" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="10" r="2.3" fill="currentColor"/></svg>',
     info: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 11v6M12 7.5v.5" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>',
   };
@@ -2673,6 +2774,7 @@
 
   function applyTheme() {
     const a = state.settings.appearance;
+    try { GLMap.onTheme(); } catch (e) { /* map not set up yet */ }
     if (a === 'system') delete docEl.dataset.theme; else docEl.dataset.theme = a;
     const metas = document.querySelectorAll('meta[name="theme-color"]');
     metas.forEach((m) => {
@@ -2992,6 +3094,8 @@
         group(
           cell({ action: 'map', icon: 'map', color: 'var(--teal)', label: 'Trip Map', value: Object.keys(state.game.locs).length + ' pins' }) +
           cell({ action: 'recap', icon: 'trophy', color: 'var(--orange)', label: 'Trip Recap', chevron: true }) +
+          cell({ action: 'timeline', icon: 'car', color: 'var(--blue)', label: 'Timeline', chevron: true }) +
+          cell({ action: 'offlineMaps', icon: 'download', color: 'var(--teal)', label: 'Offline Maps', chevron: true }) +
           (state.game.endedAt
             ? cell({ action: 'resume', icon: 'restore', color: 'var(--indigo)', label: 'Resume Trip' })
             : cell({ action: 'finish', icon: 'flag', color: 'var(--indigo)', label: 'Finish Trip' })) +
@@ -3020,6 +3124,8 @@
       games: () => Sheet.push(gamesPage),
       map: () => MapView.open(),
       recap: () => Sheet.push(recapPage(state.game.id)),
+      timeline: () => Sheet.push(timelinePage(state.game.id)),
+      offlineMaps: () => Sheet.push(offlinePage),
       finish: () => {
         if (!foundCount(state.game)) { toast({ text: 'Find a plate first!' }); return; }
         finishFlow();
@@ -3450,7 +3556,7 @@
       '</button>';
   }
 
-  const MapView = (function () {
+  const SvgMap = (function () {
     const layer = $('mapLayer');
     const svg = $('mapSvg');
     const world = $('mapWorld');
@@ -3465,7 +3571,7 @@
     let built = false, drawQueued = false, anim = null;
     let expanded = false;
 
-    const isOpen = () => !layer.hidden;
+    const isOpen = () => !layer.hidden && !layer.classList.contains('gl');
 
     function size() {
       const r = svg.getBoundingClientRect();
@@ -3659,6 +3765,7 @@
     }
 
     card.addEventListener('click', (e) => {
+      if (!isOpen()) return;
       const b = e.target.closest('[data-map]');
       if (!b) return;
       const a = b.dataset.map;
@@ -3746,9 +3853,10 @@
       select(i, false);
     }
 
-    $('mapDone').addEventListener('click', close);
-    $('mapFit').addEventListener('click', () => fitTo(interestBounds(recap), true));
+    $('mapDone').addEventListener('click', () => { if (isOpen()) close(); });
+    $('mapFit').addEventListener('click', () => { if (isOpen()) fitTo(interestBounds(recap), true); });
     $('mapLocate').addEventListener('click', () => {
+      if (!isOpen()) return;
       const me = Loc.fresh();
       if (me) {
         size();
@@ -3765,6 +3873,7 @@
     });
     let pendingLocate = false;
     chip.addEventListener('click', () => {
+      if (!isOpen()) return;
       const missing = recap.found - located.length;
       if (!missing) return;
       const list = recap.finds.filter((f) => !f.loc).map((f) => plateName(f.abbr));
@@ -3794,6 +3903,1017 @@
       view: () => Object.assign({}, view),
     };
   })();
+
+  /* ---------- Street map (MapLibre + OpenFreeMap vector tiles, USGS aerial photos) ----------
+   * A full street map with 3D buildings and satellite view. The map library is part of the
+   * app (works offline); map tiles come from OpenFreeMap while online, from saved areas when
+   * offline, and the built-in outline map fills in anywhere else. */
+
+  const OFM_STYLE = { light: 'https://tiles.openfreemap.org/styles/liberty', dark: 'https://tiles.openfreemap.org/styles/dark' };
+  const SAT_TILES = 'https://basemap.nationalmap.gov/arcgis/rest/services/USGSImageryOnly/MapServer/tile/{z}/{y}/{x}';
+  const SAT_ATTRIB = 'Aerial photos: <a href="https://www.usgs.gov/programs/national-geospatial-program/national-map" target="_blank" rel="noopener">USGS The National Map</a>';
+
+  const isDark = () => docEl.dataset.theme === 'dark' ||
+    (docEl.dataset.theme !== 'light' && root.matchMedia && root.matchMedia('(prefers-color-scheme: dark)').matches);
+
+  let mlPromise = null;
+  function loadMapLibre() {
+    if (!mlPromise) {
+      mlPromise = import('./maplibre-gl.mjs').then((m) => {
+        if (!m || !m.Map) throw new Error('Map library missing');
+        if (!document.getElementById('mlcss')) {
+          const l = document.createElement('link');
+          l.id = 'mlcss'; l.rel = 'stylesheet'; l.href = 'maplibre-gl.css';
+          document.head.appendChild(l);
+        }
+        return m;
+      }).catch((e) => { mlPromise = null; throw e; });
+    }
+    return mlPromise;
+  }
+  function webglOK() {
+    try {
+      const c = document.createElement('canvas');
+      return !!(c.getContext('webgl2') || c.getContext('webgl'));
+    } catch (e) { return false; }
+  }
+
+  /** Pin pictures for the map, drawn once per plate. */
+  function pinImage(text, color) {
+    const r = 2, w = 36 * r, h = 46 * r;
+    const c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    const x = c.getContext('2d');
+    x.scale(r, r);
+    x.shadowColor = 'rgba(0,0,0,.35)'; x.shadowBlur = 4; x.shadowOffsetY = 1.5;
+    x.beginPath();
+    x.moveTo(18, 44);
+    x.bezierCurveTo(15, 36, 4, 30, 4, 18);
+    x.arc(18, 18, 14, Math.PI, 0);
+    x.bezierCurveTo(32, 30, 21, 36, 18, 44);
+    x.closePath();
+    x.fillStyle = color; x.fill();
+    x.shadowColor = 'transparent';
+    x.lineWidth = 2; x.strokeStyle = '#fff'; x.stroke();
+    x.fillStyle = '#fff';
+    x.font = '800 11.5px -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
+    x.textAlign = 'center'; x.textBaseline = 'middle';
+    x.fillText(text, 18, 18.5);
+    return { width: w, height: h, data: x.getImageData(0, 0, w, h).data };
+  }
+
+  const GLMap = (function () {
+    const layer = $('mapLayer');
+    const holder = $('glMap');
+    const card = $('mapCard');
+    const chip = $('mapChip');
+    let ml = null, map = null, ready = false, styleKind = null;
+    let gameId = null, game = null, recap = null, located = [];
+    let selected = -1, expanded = false;
+    let satellite = false, threeD = false;
+    let meMarker = null, carMarker = null;
+    let failed = false;
+
+    const isOpen = () => !layer.hidden && layer.classList.contains('gl');
+
+    function padding() {
+      const top = (parseFloat(getComputedStyle(docEl).getPropertyValue('--safe-t')) || 0) + 110;
+      const bottom = (card.hidden ? 40 : card.offsetHeight + 30) + ($('playBar').hidden ? 0 : $('playBar').offsetHeight + 10);
+      return { top, bottom, left: 40, right: 70 };
+    }
+
+    // ----- data for the map -----
+    function routeGeo() {
+      const lines = [];
+      let cur = [], prev = null;
+      recap.route.forEach((p) => {
+        if (prev) {
+          const km = distanceKm(prev.lon, prev.lat, p.lon, p.lat);
+          const h = Math.max(1 / 60, (p.t - prev.t) / 36e5);
+          if ((km > 5 && km / h > 250) || km > 400) { if (cur.length > 1) lines.push(cur); cur = []; }
+        }
+        cur.push([p.lon, p.lat]);
+        prev = p;
+      });
+      if (cur.length > 1) lines.push(cur);
+      return { type: 'Feature', properties: {}, geometry: { type: 'MultiLineString', coordinates: lines } };
+    }
+    function findsGeo(maxTs) {
+      return {
+        type: 'FeatureCollection',
+        features: located.filter((f) => maxTs == null || f.ts <= maxTs).map((f, i) => ({
+          type: 'Feature', id: i,
+          properties: { abbr: f.abbr, n: f.n, ts: f.ts, idx: located.indexOf(f) },
+          geometry: { type: 'Point', coordinates: [f.loc.lon, f.loc.lat] },
+        })),
+      };
+    }
+    function stopsGeo() {
+      const a = analyzeTrip(game);
+      return {
+        type: 'FeatureCollection',
+        features: a.stops.map((s) => ({ type: 'Feature', properties: { kind: s.kind }, geometry: { type: 'Point', coordinates: [s.lon, s.lat] } })),
+      };
+    }
+    let fallbackGeo = null;
+    function outlineGeo() {
+      if (fallbackGeo) return fallbackGeo;
+      const features = [];
+      Geo.regions().forEach((r) => {
+        features.push({ type: 'Feature', properties: { code: r.code, kind: r.kind }, geometry: { type: 'Polygon', coordinates: r.rings.map((ring) => ring.concat([ring[0]])) } });
+      });
+      fallbackGeo = { type: 'FeatureCollection', features };
+      return fallbackGeo;
+    }
+
+    // ----- style + layers -----
+    function firstSymbolLayer() {
+      const l = map.getStyle().layers.find((x) => x.type === 'symbol');
+      return l ? l.id : undefined;
+    }
+    /** OpenFreeMap's dark style is very plain; recolour it to feel like a native dark map. */
+    function tuneDark() {
+      const set = (id, prop, v) => { if (map.getLayer(id)) map.setPaintProperty(id, prop, v); };
+      const lay = (id, prop, v) => { if (map.getLayer(id)) map.setLayoutProperty(id, prop, v); };
+      set('background', 'background-color', '#1c1d20');
+      set('water', 'fill-color', '#16283b');
+      set('waterway', 'line-color', '#1d3349');
+      set('landuse_residential', 'fill-color', '#212226');
+      set('landcover_wood', 'fill-color', '#1d2a22');
+      set('landuse_park', 'fill-color', '#1f2d23');
+      set('building', 'fill-color', '#2a2b30');
+      set('highway_path', 'line-color', '#34353a');
+      set('highway_minor', 'line-color', '#3a3b41');
+      set('highway_major_casing', 'line-color', '#1c1d20');
+      set('highway_major_inner', 'line-color', '#55565d');
+      set('highway_major_subtle', 'line-color', '#4a4b52');
+      set('highway_motorway_casing', 'line-color', '#1c1d20');
+      set('highway_motorway_inner', 'line-color', '#a8834a');
+      set('highway_motorway_subtle', 'line-color', '#7d6440');
+      set('boundary_state', 'line-color', '#5a5b62');
+      ['boundary_country_z0-4', 'boundary_country_z5-'].forEach((id) => set(id, 'line-color', '#6c6d75'));
+      set('water_name', 'text-color', '#6f8fb0');
+      set('water_name', 'text-halo-color', '#16283b');
+      ['highway_name_other', 'highway_name_motorway'].forEach((id) => { set(id, 'text-color', '#a4a5ab'); set(id, 'text-halo-color', '#1c1d20'); lay(id, 'text-transform', 'none'); });
+      ['place_other', 'place_suburb', 'place_village', 'place_town', 'place_city', 'place_city_large', 'place_state', 'place_country_other', 'place_country_minor', 'place_country_major'].forEach((id) => {
+        set(id, 'text-color', /state|country/.test(id) ? '#8e8f96' : '#e4e4e8');
+        set(id, 'text-halo-color', 'rgba(20,20,22,0.9)');
+        set(id, 'text-halo-width', 1.4);
+        if (!/state|country/.test(id)) lay(id, 'text-transform', 'none');
+      });
+    }
+    function decorate() {
+      const dark = styleKind === 'dark';
+      if (dark) tuneDark();
+      // Built-in outlines underneath, so the map is never blank where no tiles are saved (offline).
+      if (!map.getSource('outline')) map.addSource('outline', { type: 'geojson', data: outlineGeo() });
+      const bgIdx = map.getStyle().layers.findIndex((l) => l.type === 'background');
+      const afterBg = map.getStyle().layers[bgIdx + 1] && map.getStyle().layers[bgIdx + 1].id;
+      map.addLayer({ id: 'outline-sea', type: 'background', layout: { visibility: 'none' }, paint: { 'background-color': dark ? '#0d1b2a' : '#b9d6ef' } }, afterBg);
+      map.addLayer({ id: 'outline-land', type: 'fill', source: 'outline', layout: { visibility: 'none' }, paint: { 'fill-color': dark ? '#2c2c2e' : '#f3f1ea' } }, afterBg);
+      map.addLayer({ id: 'outline-line', type: 'line', source: 'outline', layout: { visibility: 'none' }, paint: { 'line-color': dark ? '#55555a' : '#b5ad9c', 'line-width': 1 } }, afterBg);
+      // Found states, softly tinted.
+      map.addLayer({
+        id: 'found-states', type: 'fill', source: 'outline',
+        filter: ['in', ['get', 'code'], ['literal', Object.keys(game.found)]],
+        paint: { 'fill-color': '#34c759', 'fill-opacity': ['interpolate', ['linear'], ['zoom'], 3, dark ? 0.12 : 0.2, 8, dark ? 0.03 : 0.06, 10, 0] },
+      }, firstSymbolLayer());
+
+      // Satellite (USGS aerial photos) sits right above the background.
+      map.addSource('sat', { type: 'raster', tiles: [SAT_TILES], tileSize: 256, maxzoom: 16, attribution: SAT_ATTRIB });
+      map.addLayer({ id: 'sat', type: 'raster', source: 'sat', layout: { visibility: 'none' }, paint: { 'raster-fade-duration': 150 } }, afterBg);
+
+      // 3D buildings for the dark style too (Liberty already has them).
+      if (dark && !map.getLayer('building-3d')) {
+        map.addLayer({
+          id: 'building-3d', type: 'fill-extrusion', source: 'openmaptiles', 'source-layer': 'building', minzoom: 14,
+          paint: {
+            'fill-extrusion-color': '#3a3a3e',
+            'fill-extrusion-height': ['coalesce', ['get', 'render_height'], 6],
+            'fill-extrusion-base': ['coalesce', ['get', 'render_min_height'], 0],
+            'fill-extrusion-opacity': 0.85,
+          },
+        });
+      }
+
+      const labels = firstSymbolLayer();
+      map.addSource('route', { type: 'geojson', data: routeGeo() });
+      map.addSource('route-play', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+      map.addLayer({ id: 'route-casing', type: 'line', source: 'route', layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: { 'line-color': dark ? '#001a33' : '#ffffff', 'line-width': ['interpolate', ['linear'], ['zoom'], 4, 5, 12, 10], 'line-opacity': 0.9 } }, labels);
+      map.addLayer({ id: 'route-line', type: 'line', source: 'route', layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: { 'line-color': '#0a84ff', 'line-width': ['interpolate', ['linear'], ['zoom'], 4, 2.6, 12, 5.5] } }, labels);
+      map.addLayer({ id: 'route-play', type: 'line', source: 'route-play', layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: { 'line-color': '#5ac8fa', 'line-width': ['interpolate', ['linear'], ['zoom'], 4, 4, 12, 8] } }, labels);
+
+      map.addSource('stops', { type: 'geojson', data: stopsGeo() });
+      map.addLayer({ id: 'stops', type: 'circle', source: 'stops', minzoom: 6,
+        paint: { 'circle-radius': 5.5, 'circle-color': ['match', ['get', 'kind'], 'overnight', '#5856d6', '#ff9500'], 'circle-stroke-color': '#fff', 'circle-stroke-width': 2 } });
+
+      map.addSource('finds', { type: 'geojson', data: findsGeo(), cluster: true, clusterRadius: 38, clusterMaxZoom: 12 });
+      map.addLayer({ id: 'finds-cluster', type: 'circle', source: 'finds', filter: ['has', 'point_count'],
+        paint: { 'circle-color': '#5856d6', 'circle-radius': ['step', ['get', 'point_count'], 17, 5, 20, 15, 24], 'circle-stroke-color': '#fff', 'circle-stroke-width': 2.5 } });
+      map.addLayer({ id: 'finds-count', type: 'symbol', source: 'finds', filter: ['has', 'point_count'],
+        layout: { 'text-field': ['get', 'point_count_abbreviated'], 'text-font': ['Noto Sans Regular'], 'text-size': 14, 'text-allow-overlap': true },
+        paint: { 'text-color': '#ffffff' } });
+      map.addLayer({ id: 'finds-pin', type: 'symbol', source: 'finds', filter: ['!', ['has', 'point_count']],
+        layout: { 'icon-image': ['concat', 'pin-', ['get', 'abbr']], 'icon-anchor': 'bottom', 'icon-allow-overlap': true, 'icon-ignore-placement': true,
+          'symbol-sort-key': ['get', 'n'] } });
+      map.addSource('sel', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+      map.addLayer({ id: 'finds-sel', type: 'symbol', source: 'sel',
+        layout: { 'icon-image': ['concat', 'pinsel-', ['get', 'abbr']], 'icon-anchor': 'bottom', 'icon-size': 1.22, 'icon-allow-overlap': true, 'icon-ignore-placement': true } });
+
+      applySatellite();
+      applyOffline();
+    }
+    function addPinImages() {
+      PLATES.forEach((p) => {
+        if (!map.hasImage('pin-' + p.abbr)) map.addImage('pin-' + p.abbr, pinImage(p.abbr, '#ff3b30'), { pixelRatio: 2 });
+        if (!map.hasImage('pinsel-' + p.abbr)) map.addImage('pinsel-' + p.abbr, pinImage(p.abbr, '#007aff'), { pixelRatio: 2 });
+      });
+    }
+    // Missing sprite icons (rare): ignore quietly.
+    function onMissingImage(e) {
+      if (/^pin/.test(e.id)) return;
+      if (!map.hasImage(e.id)) map.addImage(e.id, { width: 1, height: 1, data: new Uint8Array(4) });
+    }
+
+    function applySatellite() {
+      if (!map || !map.getLayer('sat')) return;
+      map.setLayoutProperty('sat', 'visibility', satellite ? 'visible' : 'none');
+      // Satellite = photo + roads and names on top (like Google's hybrid view).
+      map.getStyle().layers.forEach((l) => {
+        if (['sat', 'outline-sea', 'outline-land', 'outline-line', 'found-states', 'route-casing', 'route-line', 'route-play', 'stops', 'finds-cluster', 'finds-count', 'finds-pin', 'finds-sel'].includes(l.id)) return;
+        if (l.type === 'line' && /highway|road|bridge|tunnel|railway|aeroway|path|waterway|transit/.test(l.id)) {
+          map.setLayoutProperty(l.id, 'visibility', satellite ? 'none' : 'visible');
+          return;
+        }
+        if (l.type === 'fill' || l.type === 'fill-extrusion' || l.type === 'raster' || l.type === 'hillshade') {
+          map.setLayoutProperty(l.id, 'visibility', satellite ? 'none' : (l.id === 'building-3d' && !threeD ? 'none' : 'visible'));
+        }
+      });
+      if (map.getLayer('found-states')) map.setLayoutProperty('found-states', 'visibility', satellite ? 'none' : 'visible');
+      $('glSat').classList.toggle('on', satellite);
+      $('glSat').setAttribute('aria-pressed', String(satellite));
+    }
+    function apply3D(animate) {
+      if (!map) return;
+      if (map.getLayer('building-3d')) map.setLayoutProperty('building-3d', 'visibility', threeD && !satellite ? 'visible' : 'none');
+      const target = threeD ? { pitch: 58, zoom: Math.max(map.getZoom(), 15.5), bearing: map.getBearing() || -20 } : { pitch: 0, bearing: 0 };
+      map.easeTo(Object.assign({ duration: animate && !reduceMotion() ? 900 : 0 }, target));
+      $('gl3d').classList.toggle('on', threeD);
+      $('gl3d').setAttribute('aria-pressed', String(threeD));
+    }
+    let offline = !navigator.onLine;
+    function applyOffline() {
+      if (!map || !map.getLayer('outline-land')) return;
+      // Offline: the outline map shows through wherever no saved tiles exist.
+      ['outline-sea', 'outline-land', 'outline-line'].forEach((id) => map.setLayoutProperty(id, 'visibility', offline ? 'visible' : 'none'));
+    }
+    const netChange = (off) => { offline = off; if (!off) failed = false; if (map && desiredOffMax() !== offMax) applyStyle(); else applyOffline(); };
+    root.addEventListener('online', () => netChange(false));
+    root.addEventListener('offline', () => netChange(true));
+
+    function wantedStyle() { return isDark() ? 'dark' : 'light'; }
+    function setStyleKind(kind) {
+      styleKind = kind;
+      applyStyle();
+    }
+
+    /* Offline, map tiles come only from saved areas. States are saved down to zoom 10, so the map is told
+     * that's as detailed as it gets, and stretches those tiles when you zoom in instead of going blank.
+     * Inside a saved "around me" area it uses the full street detail (zoom 14). */
+    let offMax = null;
+    function desiredOffMax() {
+      if (!offline) return null;
+      const c = map && map.getCenter();
+      const around = loadOffline().areas.filter((a) => a.kind === 'around' && (a.done || a.next));
+      if (c && around.some((a) => distanceKm(a.center[0], a.center[1], c.lng, c.lat) < a.radiusKm)) return 14;
+      return 10;
+    }
+    const OFM_ATTRIB = '<a href="https://openfreemap.org" target="_blank" rel="noopener">OpenFreeMap</a> <a href="https://www.openmaptiles.org/" target="_blank" rel="noopener">&copy; OpenMapTiles</a> Data from <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a>';
+    let styleSeq = 0;
+    async function applyStyle() {
+      const seq = ++styleSeq;
+      const mz = desiredOffMax();
+      if (mz != null) { try { await getTileTemplate(); } catch (e) { /* no saved copy */ } }
+      if (seq !== styleSeq || !map) return;
+      offMax = mz;
+      ready = false;
+      const opts = { diff: false };
+      if (mz != null && tileTemplate) {
+        opts.transformStyle = (prev, next) => {
+          next.sources.openmaptiles = { type: 'vector', tiles: [tileTemplate], maxzoom: mz, attribution: OFM_ATTRIB };
+          return next;
+        };
+      }
+      map.setStyle(OFM_STYLE[styleKind], opts);
+    }
+
+    function build() {
+      styleKind = wantedStyle();
+      const b = interestLngLat();
+      map = new ml.Map({
+        container: holder,
+        bounds: b, fitBoundsOptions: { padding: padding() },
+        attributionControl: { compact: true },
+        maxPitch: 70,
+        dragRotate: true,
+        pitchWithRotate: true,
+        fadeDuration: 150,
+      });
+      map.touchZoomRotate.enableRotation();
+      applyStyle();
+      map.on('moveend', () => { if (offline && ready && desiredOffMax() !== offMax) applyStyle(); });
+      map.on('styleimagemissing', onMissingImage);
+      map.on('style.load', () => {
+        try { map.setProjection({ type: 'globe' }); } catch (e) { /* older library */ }
+        try {
+          map.setSky({ 'sky-color': isDark() ? '#0b1a2e' : '#a7cdf2', 'horizon-color': isDark() ? '#1c2a3d' : '#e8f1fb', 'sky-horizon-blend': 0.6, 'atmosphere-blend': ['interpolate', ['linear'], ['zoom'], 0, 1, 6, 0.4, 9, 0] });
+        } catch (e) { /* ignore */ }
+        addPinImages();
+        decorate();
+        ready = true;
+        map.once('idle', () => { const attrib = holder.querySelector('.maplibregl-ctrl-attrib'); if (attrib) attrib.classList.remove('maplibregl-compact-show'); });
+        refreshData();
+        apply3D(false);
+      });
+      map.on('error', (e) => {
+        // A style that can't load at all (offline and never cached): fall back to the outline map.
+        if (!ready && e && e.error && /style/i.test(String(e.error.message || e.error))) fail();
+      });
+      map.on('click', 'finds-pin', (e) => {
+        const f = e.features && e.features[0];
+        if (f) select(f.properties.idx, false);
+      });
+      map.on('click', 'finds-cluster', async (e) => {
+        const f = e.features && e.features[0];
+        if (!f) return;
+        try {
+          const z = await map.getSource('finds').getClusterExpansionZoom(f.properties.cluster_id);
+          map.easeTo({ center: f.geometry.coordinates, zoom: z + 0.3, duration: 500 });
+        } catch (err) { /* ignore */ }
+      });
+      map.on('click', (e) => {
+        const hits = map.queryRenderedFeatures(e.point, { layers: ['finds-pin', 'finds-cluster', 'finds-sel'].filter((id) => map.getLayer(id)) });
+        if (!hits.length && selected >= 0 && !playing) select(-1);
+      });
+      ['finds-pin', 'finds-cluster'].forEach((id) => {
+        map.on('mouseenter', id, () => { map.getCanvas().style.cursor = 'pointer'; });
+        map.on('mouseleave', id, () => { map.getCanvas().style.cursor = ''; });
+      });
+    }
+
+    function interestLngLat() {
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      const add = (lon, lat) => { x0 = Math.min(x0, lon); x1 = Math.max(x1, lon); y0 = Math.min(y0, lat); y1 = Math.max(y1, lat); };
+      located.forEach((f) => add(f.loc.lon, f.loc.lat));
+      recap.route.forEach((p) => add(p.lon, p.lat));
+      if (x0 === Infinity) return [[-125, 24.5], [-66.5, 49.5]];
+      const pad = 0.15;
+      if (x1 - x0 < pad) { x0 -= pad; x1 += pad; }
+      if (y1 - y0 < pad) { y0 -= pad; y1 += pad; }
+      return [[x0, y0], [x1, y1]];
+    }
+
+    function loadGame(id) {
+      game = gameById(state, id);
+      if (!game) return false;
+      gameId = id;
+      recap = computeRecap(game, Date.now());
+      located = recap.finds.filter((f) => f.loc);
+      $('mapTitle').textContent = game.name || (id === state.game.id ? 'Trip Map' : 'Saved Game');
+      const missing = recap.found - located.length;
+      chip.textContent = recap.found === 0 ? 'Plates you find will appear here'
+        : located.length === 0 ? 'No locations saved yet'
+          : located.length + ' on the map' + (missing ? ' · ' + missing + ' without a location' : '');
+      $('mapLocate').hidden = !(id === state.game.id && Loc.supported());
+      $('glPlay').hidden = located.length + recap.route.length < 2;
+      return true;
+    }
+    function refreshData() {
+      if (!map || !ready) return;
+      map.getSource('route').setData(routeGeo());
+      map.getSource('finds').setData(findsGeo(playing ? playTs : null));
+      map.getSource('stops').setData(stopsGeo());
+      map.setFilter('found-states', ['in', ['get', 'code'], ['literal', Object.keys(game.found)]]);
+      updateSel();
+      updateMe();
+    }
+    function updateSel() {
+      if (!map || !ready) return;
+      const f = located[selected];
+      map.getSource('sel').setData({ type: 'FeatureCollection', features: f ? [{ type: 'Feature', properties: { abbr: f.abbr }, geometry: { type: 'Point', coordinates: [f.loc.lon, f.loc.lat] } }] : [] });
+    }
+    function updateMe() {
+      const me = gameId === state.game.id && Loc.fresh();
+      if (!me || !map) { if (meMarker) { meMarker.remove(); meMarker = null; } return; }
+      if (!meMarker) {
+        const el = document.createElement('div');
+        el.className = 'gl-me';
+        el.innerHTML = '<span class="gl-me-pulse"></span><span class="gl-me-dot"></span>';
+        meMarker = new ml.Marker({ element: el }).setLngLat([me.lon, me.lat]).addTo(map);
+      } else meMarker.setLngLat([me.lon, me.lat]);
+    }
+
+    function fit(animate) {
+      if (!map) return;
+      map.fitBounds(interestLngLat(), { padding: padding(), duration: animate && !reduceMotion() ? 900 : 0, pitch: threeD ? 45 : 0, bearing: 0, maxZoom: 14 });
+    }
+
+    async function open(opts) {
+      opts = opts || {};
+      if (failed || !webglOK()) return false;
+      try { ml = await loadMapLibre(); } catch (e) { failed = true; return false; }
+      if (!loadGame(opts.gameId || state.game.id)) return true;
+      if (document.activeElement && document.activeElement.blur) document.activeElement.blur();
+      layer.classList.add('gl');
+      layer.hidden = false;
+      docEl.classList.add('map-open');
+      requestAnimationFrame(() => layer.classList.add('open'));
+      selected = -1; expanded = false; card.hidden = true;
+      stopPlay(true);
+      panelSpace();
+      if (!map) {
+        build();
+      } else {
+        map.resize();
+        if (styleKind !== wantedStyle()) setStyleKind(wantedStyle()); else refreshData();
+        fit(false);
+      }
+      const i = opts.abbr ? located.findIndex((f) => f.abbr === opts.abbr) : -1;
+      const go = () => {
+        if (i >= 0) {
+          select(i, false);
+          map.jumpTo({ center: [located[i].loc.lon, located[i].loc.lat], zoom: 13 });
+        } else if (!opts.abbr && !reduceMotion() && located.length) {
+          // A little flourish: sweep in from the whole country.
+          const b = interestLngLat();
+          map.jumpTo({ center: [(b[0][0] + b[1][0]) / 2, (b[0][1] + b[1][1]) / 2], zoom: 2.6 });
+          setTimeout(() => fit(true), 120);
+        }
+      };
+      if (ready) go(); else map.once('idle', go);
+      $('mapDone').focus({ preventScroll: true });
+      return true;
+    }
+    function close() {
+      if (layer.hidden) return;
+      stopPlay(true);
+      layer.classList.remove('open');
+      docEl.classList.remove('map-open');
+      closeLayers();
+      setTimeout(() => { layer.hidden = true; layer.classList.remove('gl'); card.hidden = true; }, reduceMotion() ? 0 : 280);
+    }
+    function fail() {
+      failed = true;
+      close();
+      toast({ text: 'The street map couldn’t load, so here’s the built-in map.', duration: 4000 });
+      setTimeout(() => MapView.open({ gameId }), 320);
+    }
+
+    // ----- pin card (shares the look of the outline map's card) -----
+    function cardHTML(f) {
+      const p = PLATE_BY_ABBR[f.abbr];
+      const n = located.indexOf(f);
+      return '<div class="map-card-head">' +
+          '<span class="plate-badge big">' + p.abbr + '</span>' +
+          '<div class="map-card-title"><strong>' + esc(p.name) + '</strong><span>#' + f.n + ' · ' + esc(formatFoundTime(f.ts, Date.now())) + '</span></div>' +
+          '<button type="button" class="map-card-close" data-map="deselect" aria-label="Close">' + ICON.close + '</button>' +
+        '</div>' +
+        '<div class="map-card-body">' + findFacts(game, recap, f, { compact: !expanded }) + '</div>' +
+        '<div class="map-card-foot">' +
+          '<button type="button" class="pill" data-map="prev" aria-label="Previous plate"' + (n <= 0 ? ' disabled' : '') + '>' + ICON.chevronLeft + '</button>' +
+          '<button type="button" class="pill wide" data-map="more">' + (expanded ? 'Show Less' : 'Show More') + '</button>' +
+          '<button type="button" class="pill wide" data-map="details">Details</button>' +
+          '<button type="button" class="pill" data-map="next" aria-label="Next plate"' + (n >= located.length - 1 ? ' disabled' : '') + '>' + ICON.chevronRight + '</button>' +
+        '</div>';
+    }
+    function panelSpace() {
+      requestAnimationFrame(() => {
+        const el = !bar.hidden ? bar : !card.hidden ? card : null;
+        layer.style.setProperty('--panel-h', el ? el.offsetHeight + 10 + 'px' : '0px');
+      });
+    }
+    function select(i, fly) {
+      selected = i;
+      updateSel();
+      if (i < 0) { card.hidden = true; panelSpace(); return; }
+      const f = located[i];
+      card.innerHTML = cardHTML(f);
+      card.classList.toggle('expanded', expanded);
+      card.hidden = false;
+      panelSpace();
+      if (fly && map) {
+        map.easeTo({ center: [f.loc.lon, f.loc.lat], zoom: Math.max(map.getZoom(), 11), padding: padding(), duration: reduceMotion() ? 0 : 700 });
+      }
+    }
+    card.addEventListener('click', (e) => {
+      if (!isOpen()) return;
+      const b = e.target.closest('[data-map]');
+      if (!b) return;
+      e.stopImmediatePropagation();
+      const a = b.dataset.map;
+      if (a === 'deselect') select(-1);
+      if (a === 'prev' && selected > 0) select(selected - 1, true);
+      if (a === 'next' && selected < located.length - 1) select(selected + 1, true);
+      if (a === 'more') { expanded = !expanded; select(selected, false); }
+      if (a === 'details') { const f = located[selected]; close(); openDetail(gameId, f.abbr); }
+    }, true);
+
+    // ----- satellite + 3D buttons -----
+    function closeLayers() { /* controls are always visible */ }
+    $('glSat').addEventListener('click', () => { satellite = !satellite; applySatellite(); apply3D(false); });
+    $('gl3d').addEventListener('click', () => { threeD = !threeD; apply3D(true); });
+
+    // ----- route playback -----
+    let playing = false, playTs = null, raf = 0, playPos = 0, playSpeed = 1, lastFrame = 0, path = null, shownFinds = new Set();
+    const bar = $('playBar');
+    function buildPath() {
+      const pts = recap.route.length >= 2 ? recap.route : located.map((f) => ({ t: f.ts, lat: f.loc.lat, lon: f.loc.lon }));
+      const out = [];
+      let d = 0, prev = null;
+      pts.forEach((p) => {
+        if (prev) {
+          const km = distanceKm(prev.lon, prev.lat, p.lon, p.lat);
+          const h = Math.max(1 / 60, (p.t - prev.t) / 36e5);
+          if (!((km > 5 && km / h > 250) || km > 400)) d += km;
+        }
+        out.push({ t: p.t, lat: p.lat, lon: p.lon, d });
+        prev = p;
+      });
+      return { pts: out, total: Math.max(d, 0.001) };
+    }
+    function at(pos) {
+      const pts = path.pts;
+      const target = pos * path.total;
+      let i = 1;
+      while (i < pts.length - 1 && pts[i].d < target) i++;
+      const a = pts[i - 1], b = pts[i] || a;
+      const span = b.d - a.d;
+      const f = span > 0 ? Math.min(1, Math.max(0, (target - a.d) / span)) : 1;
+      return { lon: a.lon + (b.lon - a.lon) * f, lat: a.lat + (b.lat - a.lat) * f, t: a.t + (b.t - a.t) * f, i, bearing: bearingOf(a, b) };
+    }
+    function bearingOf(a, b) {
+      const R = Math.PI / 180;
+      const y = Math.sin((b.lon - a.lon) * R) * Math.cos(b.lat * R);
+      const x = Math.cos(a.lat * R) * Math.sin(b.lat * R) - Math.sin(a.lat * R) * Math.cos(b.lat * R) * Math.cos((b.lon - a.lon) * R);
+      return (Math.atan2(y, x) / R + 360) % 360;
+    }
+    function startPlay() {
+      if (!map || !ready) return;
+      path = buildPath();
+      if (path.pts.length < 2) { toast({ text: 'Not enough of a route to play yet.' }); return; }
+      select(-1);
+      closeLayers();
+      playing = true;
+      if (playPos >= 1) playPos = 0;
+      shownFinds = new Set();
+      bar.hidden = false;
+      layer.classList.add('playing');
+      panelSpace();
+      if (!carMarker) {
+        const el = document.createElement('div');
+        el.className = 'gl-car';
+        el.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.5l6.5 16-6.5-3.6-6.5 3.6z" fill="#fff" stroke="#fff" stroke-width="1.2" stroke-linejoin="round"/></svg>';
+        carMarker = new ml.Marker({ element: el, rotationAlignment: 'map', pitchAlignment: 'viewport' });
+      }
+      const p0 = at(playPos);
+      carMarker.setLngLat([p0.lon, p0.lat]).addTo(map);
+      map.easeTo({ center: [p0.lon, p0.lat], zoom: 9.6, pitch: reduceMotion() ? 0 : 50, bearing: reduceMotion() ? 0 : p0.bearing, duration: reduceMotion() ? 0 : 900 });
+      setPlayIcon();
+      lastFrame = 0;
+      setTimeout(() => { if (playing) raf = requestAnimationFrame(frame); }, reduceMotion() ? 0 : 900);
+    }
+    function pausePlay() {
+      playing = false;
+      cancelAnimationFrame(raf);
+      setPlayIcon();
+    }
+    function stopPlay(silent) {
+      pausePlay();
+      playTs = null;
+      playPos = 0;
+      bar.hidden = true;
+      layer.classList.remove('playing');
+      panelSpace();
+      $('playPop').hidden = true;
+      if (carMarker) carMarker.remove();
+      if (map && ready) {
+        map.getSource('route-play').setData({ type: 'FeatureCollection', features: [] });
+        map.getSource('finds').setData(findsGeo());
+        if (!silent) { map.easeTo({ pitch: threeD ? 58 : 0, bearing: 0, duration: 500 }); setTimeout(() => fit(true), 520); }
+      }
+    }
+    function setPlayIcon() {
+      $('playToggle').innerHTML = playing ? ICON.pause : ICON.play;
+      $('playToggle').setAttribute('aria-label', playing ? 'Pause' : 'Play');
+    }
+    const PLAY_SECONDS = 45; // the whole trip, at 1×
+    function frame(now) {
+      if (!playing) return;
+      const dt = lastFrame ? Math.min(0.1, (now - lastFrame) / 1000) : 0;
+      lastFrame = now;
+      playPos = Math.min(1, playPos + (dt * playSpeed) / PLAY_SECONDS);
+      renderPlay(true);
+      if (playPos >= 1) { pausePlay(); playTs = null; map.getSource('finds').setData(findsGeo()); return; }
+      raf = requestAnimationFrame(frame);
+    }
+    let camBearing = null;
+    function renderPlay(follow) {
+      const p = at(playPos);
+      playTs = p.t;
+      carMarker.setLngLat([p.lon, p.lat]);
+      carMarker.setRotation(p.bearing);
+      // Route driven so far.
+      const done = path.pts.slice(0, p.i).map((q) => [q.lon, q.lat]).concat([[p.lon, p.lat]]);
+      map.getSource('route-play').setData({ type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: done } });
+      // Pins appear as they were found.
+      const newly = located.filter((f) => f.ts <= p.t && !shownFinds.has(f.abbr));
+      if (newly.length) {
+        newly.forEach((f) => shownFinds.add(f.abbr));
+        map.getSource('finds').setData(findsGeo(p.t));
+        popFind(newly[newly.length - 1]);
+      }
+      $('playSlider').value = String(Math.round(playPos * 1000));
+      const d = new Date(p.t);
+      $('playWhen').textContent = d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' }) + ' · ' + formatTime(p.t);
+      $('playCount').textContent = shownFinds.size + ' of ' + TOTAL;
+      if (follow) {
+        if (reduceMotion()) { map.jumpTo({ center: [p.lon, p.lat] }); return; }
+        if (camBearing == null) camBearing = map.getBearing();
+        let diff = ((p.bearing - camBearing + 540) % 360) - 180;
+        camBearing = (camBearing + diff * 0.04 + 360) % 360;
+        map.jumpTo({ center: [p.lon, p.lat], bearing: camBearing });
+      }
+    }
+    let popTimer = null;
+    function popFind(f) {
+      const pop = $('playPop');
+      pop.innerHTML = '<span class="plate-badge">' + f.abbr + '</span><span><strong>' + esc(PLATE_BY_ABBR[f.abbr].name) + '</strong><small>#' + f.n + (f.loc ? ' · ' + esc(placeLabel(f.loc, true)) : '') + '</small></span>';
+      pop.hidden = false;
+      pop.classList.remove('show');
+      void pop.offsetWidth;
+      pop.classList.add('show');
+      clearTimeout(popTimer);
+      popTimer = setTimeout(() => { pop.classList.remove('show'); setTimeout(() => { pop.hidden = true; }, 250); }, 2200);
+    }
+    $('glPlay').addEventListener('click', () => { if (playing || !bar.hidden) stopPlay(false); else startPlay(); });
+    $('playToggle').addEventListener('click', () => {
+      if (playing) pausePlay();
+      else { if (playPos >= 1) { playPos = 0; shownFinds = new Set(); map.getSource('finds').setData(findsGeo(0)); } playing = true; lastFrame = 0; setPlayIcon(); raf = requestAnimationFrame(frame); }
+    });
+    $('playClose').addEventListener('click', () => stopPlay(false));
+    $('playSpeed').addEventListener('click', () => {
+      playSpeed = playSpeed === 1 ? 2 : playSpeed === 2 ? 4 : 1;
+      $('playSpeed').textContent = playSpeed + '×';
+    });
+    $('playSlider').addEventListener('input', () => {
+      if (!path) return;
+      playPos = Number($('playSlider').value) / 1000;
+      shownFinds = new Set(located.filter((f) => f.ts <= at(playPos).t).map((f) => f.abbr));
+      map.getSource('finds').setData(findsGeo(at(playPos).t));
+      renderPlay(true);
+    });
+
+    // ----- buttons shared with the outline map -----
+    $('mapFit').addEventListener('click', (e) => { if (!isOpen()) return; e.stopImmediatePropagation(); fit(true); }, true);
+    $('mapLocate').addEventListener('click', (e) => {
+      if (!isOpen()) return;
+      e.stopImmediatePropagation();
+      const me = Loc.fresh();
+      if (me) { updateMe(); map.flyTo({ center: [me.lon, me.lat], zoom: Math.max(map.getZoom(), 14), duration: reduceMotion() ? 0 : 1200 }); return; }
+      if (!state.settings.location) { toast({ text: 'Location is off. Turn it on in ☰ › Settings.', duration: 4000 }); return; }
+      state.ui.locAsked = true;
+      Loc.start();
+      toast({ text: 'Finding your location…', duration: 2500 });
+      locateWhenReady = true;
+    }, true);
+    let locateWhenReady = false;
+    $('mapDone').addEventListener('click', (e) => { if (!isOpen()) return; e.stopImmediatePropagation(); close(); }, true);
+    $('glOffline').addEventListener('click', () => { close(); setTimeout(() => Sheet.open(offlinePage), 300); });
+    chip.addEventListener('click', (e) => {
+      if (!isOpen()) return;
+      e.stopImmediatePropagation();
+      const missing = recap.found - located.length;
+      if (!missing) return;
+      showAlert({
+        title: missing + ' without a location',
+        message: recap.finds.filter((f) => !f.loc).map((f) => PLATE_BY_ABBR[f.abbr].name).join(', ') + '\n\nThese were found before location was turned on, or the phone couldn’t get a GPS fix in time.',
+        buttons: [{ label: 'OK', style: 'cancel' }],
+      });
+    }, true);
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && isOpen() && alertLayer.hidden && !Sheet.isOpen()) close(); });
+
+    return {
+      open, close, isOpen,
+      available: () => !failed && webglOK(),
+      refresh() { if (isOpen() && loadGame(gameId)) { if (selected >= located.length) selected = -1; refreshData(); if (selected >= 0) select(selected, false); } },
+      refreshRoute() { if (isOpen() && gameId === state.game.id && ready) { recap = computeRecap(state.game, Date.now()); map.getSource('route').setData(routeGeo()); } },
+      onFix(l) {
+        if (!isOpen()) return;
+        updateMe();
+        if (locateWhenReady) { locateWhenReady = false; map.flyTo({ center: [l.lon, l.lat], zoom: 14, duration: reduceMotion() ? 0 : 1200 }); }
+      },
+      onTheme() { if (map && isOpen() && styleKind !== wantedStyle()) setStyleKind(wantedStyle()); },
+      map: () => map,
+      state: () => ({ ready, satellite, threeD, playing, playPos, selected, styleKind }),
+    };
+  })();
+
+  /* ---------- Offline maps (saved areas) ----------
+   * OpenFreeMap allows saving areas for offline use: each download at most 3,000 tiles and
+   * 50 MB, at most 4 requests at a time, each started by the user. Bigger areas are split
+   * into parts, and the user taps to start each part. */
+
+  const OFFLINE_KEY = 'plateSpotter.offline';
+  const TILE_CACHE = 'ofm-saved-v1';
+  const PART_TILES = 3000, PART_BYTES = 48 * 1024 * 1024, PARALLEL = 4;
+
+  function loadOffline() {
+    try { const d = JSON.parse(localStorage.getItem(OFFLINE_KEY) || '{}'); return { areas: Array.isArray(d.areas) ? d.areas : [] }; } catch (e) { return { areas: [] }; }
+  }
+  function saveOffline(d) { try { localStorage.setItem(OFFLINE_KEY, JSON.stringify(d)); } catch (e) { /* ignore */ } }
+
+  const lon2x = (lon, z) => Math.floor(((lon + 180) / 360) * 2 ** z);
+  const lat2y = (lat, z) => { const r = (lat * Math.PI) / 180; return Math.floor(((1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2) * 2 ** z); };
+  const x2lon = (x, z) => (x / 2 ** z) * 360 - 180;
+  const y2lat = (y, z) => { const n = Math.PI - (2 * Math.PI * y) / 2 ** z; return (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n))); };
+
+  /** Tiles covering a state (zoom 0–10: highways, roads, towns) or a circle around a place (to 14: every street). */
+  function areaTiles(area) {
+    const out = [];
+    const inPoly = area.kind === 'state' ? (lon, lat) => Geo.regionNear(lon, lat) === area.code : null;
+    for (let z = 0; z <= area.maxZoom; z++) {
+      const [w, s, e, n] = area.bbox;
+      const x0 = lon2x(w, z), x1 = lon2x(e, z), y0 = lat2y(n, z), y1 = lat2y(s, z);
+      for (let x = x0; x <= x1; x++) {
+        for (let y = y0; y <= y1; y++) {
+          if (inPoly && z >= 6) {
+            // Keep only tiles that touch the state: test a 3×3 grid of points in the tile, then its neighbours' edges.
+            const lw = x2lon(x, z), le = x2lon(x + 1, z), ln = y2lat(y, z), ls = y2lat(y + 1, z);
+            let hit = false;
+            for (let i = 0; i <= 2 && !hit; i++) for (let j = 0; j <= 2 && !hit; j++) hit = inPoly(lw + ((le - lw) * i) / 2, ln + ((ls - ln) * j) / 2);
+            if (!hit) continue;
+          }
+          if (area.kind === 'around' && z >= 8) {
+            const cx = x2lon(x + 0.5, z), cy = y2lat(y + 0.5, z);
+            const half = distanceKm(x2lon(x, z), y2lat(y, z), cx, cy);
+            if (distanceKm(area.center[0], area.center[1], cx, cy) > area.radiusKm + half) continue;
+          }
+          out.push(z + '/' + x + '/' + y);
+        }
+      }
+    }
+    return out;
+  }
+  function stateBox(code) {
+    let w = 180, s = 90, e = -180, n = -90;
+    const r = Geo.regions().find((x) => x.code === code);
+    r.rings.forEach((ring) => ring.forEach(([lon, lat]) => { w = Math.min(w, lon); e = Math.max(e, lon); s = Math.min(s, lat); n = Math.max(n, lat); }));
+    return [w - 0.05, s - 0.05, e + 0.05, n + 0.05];
+  }
+
+  let tileTemplate = null;
+  async function getTileTemplate() {
+    if (tileTemplate) return tileTemplate;
+    const r = await fetch('https://tiles.openfreemap.org/planet');
+    const j = await r.json();
+    tileTemplate = j.tiles[0];
+    return tileTemplate;
+  }
+  /** Style, icons and fonts, so a saved area also has labels when offline. */
+  async function saveMapAssets() {
+    const cache = await caches.open('ofm-assets-v1');
+    const urls = [OFM_STYLE.light, OFM_STYLE.dark, 'https://tiles.openfreemap.org/planet'];
+    let sprite = null;
+    const fonts = new Set();
+    for (const u of [OFM_STYLE.light, OFM_STYLE.dark]) {
+      try {
+        const st = await (await fetch(u)).json();
+        sprite = st.sprite;
+        st.layers.forEach((l) => { const f = l.layout && l.layout['text-font']; if (Array.isArray(f)) fonts.add(f.join(',')); });
+      } catch (e) { /* keep going */ }
+    }
+    fonts.add('Noto Sans Regular');
+    if (sprite) ['', '@2x'].forEach((r) => { urls.push(sprite + r + '.json', sprite + r + '.png'); });
+    fonts.forEach((f) => ['0-255', '256-511', '8192-8447'].forEach((range) => urls.push('https://tiles.openfreemap.org/fonts/' + f + '/' + range + '.pbf')));
+    await Promise.all(urls.map(async (u) => {
+      try { const r = await fetch(u); if (r.ok) await cache.put(u, r); } catch (e) { /* ignore */ }
+    }));
+  }
+
+  const Offline = (function () {
+    let job = null; // { area, tiles, next, part, bytes, done, running, cancel }
+
+    async function runPart(area) {
+      const data = loadOffline();
+      const a = data.areas.find((x) => x.id === area.id);
+      if (!a || job) return;
+      const tiles = areaTiles(a);
+      const tpl = await getTileTemplate();
+      const cache = await caches.open(TILE_CACHE);
+      if (!a.assets) { await saveMapAssets(); a.assets = true; }
+      job = { id: a.id, total: tiles.length, next: a.next || 0, startedAt: a.next || 0, partBytes: 0, cancel: false };
+      Sheet.refresh();
+      const nextTile = () => {
+        if (job.cancel) return null;
+        if (job.next >= tiles.length) return null;
+        if (job.next - job.startedAt >= PART_TILES || job.partBytes >= PART_BYTES) return null;
+        return tiles[job.next++];
+      };
+      const worker = async () => {
+        let t;
+        while ((t = nextTile())) {
+          const [z, x, y] = t.split('/');
+          const key = 'https://ofm.saved/tile/' + t;
+          try {
+            if (await cache.match(key)) continue;
+            const r = await fetch(tpl.replace('{z}', z).replace('{x}', x).replace('{y}', y) + '?ps-save=1');
+            if (!r.ok) continue;
+            const buf = await r.arrayBuffer();
+            job.partBytes += buf.byteLength;
+            a.bytes = (a.bytes || 0) + buf.byteLength;
+            await cache.put(key, new Response(buf, { headers: { 'Content-Type': 'application/x-protobuf' } }));
+          } catch (e) { if (!navigator.onLine) { job.cancel = true; } }
+          if (job.next % 40 === 0) progress(a);
+        }
+      };
+      await Promise.all(Array.from({ length: PARALLEL }, worker));
+      a.next = job.next;
+      a.tiles = tiles.length;
+      a.done = a.next >= tiles.length;
+      a.savedAt = Date.now();
+      const stopped = job.cancel;
+      job = null;
+      const d2 = loadOffline();
+      d2.areas = d2.areas.map((x) => (x.id === a.id ? a : x));
+      saveOffline(d2);
+      Sheet.refresh();
+      if (stopped && !navigator.onLine) toast({ text: 'Download paused: no connection. Tap Continue when you’re back online.', duration: 5000 });
+      else if (a.done) toast({ text: a.name + ' saved for offline use', icon: 'check', duration: 4000 });
+      else toast({ text: 'Part saved. Tap Continue to download the next part.', duration: 4500 });
+    }
+    function progress(a) {
+      const el = document.querySelector('[data-progress="' + a.id + '"]');
+      if (el && job) {
+        el.style.setProperty('--p', (job.next / job.total).toFixed(3));
+        const t = document.querySelector('[data-progress-text="' + a.id + '"]');
+        if (t) t.textContent = Math.round((job.next / job.total) * 100) + '% · ' + formatBytes(a.bytes || 0);
+      }
+    }
+    function addArea(area) {
+      const d = loadOffline();
+      if (d.areas.some((x) => x.id === area.id)) return d.areas.find((x) => x.id === area.id);
+      d.areas.push(area);
+      saveOffline(d);
+      return area;
+    }
+    async function removeArea(id) {
+      const d = loadOffline();
+      const gone = d.areas.find((x) => x.id === id);
+      d.areas = d.areas.filter((x) => x.id !== id);
+      saveOffline(d);
+      if (!gone) return;
+      // Delete tiles no other saved area still uses.
+      const keep = new Set();
+      d.areas.forEach((a) => areaTiles(a).forEach((t) => keep.add(t)));
+      const cache = await caches.open(TILE_CACHE);
+      await Promise.all(areaTiles(gone).filter((t) => !keep.has(t)).map((t) => cache.delete('https://ofm.saved/tile/' + t)));
+    }
+    return { runPart, addArea, removeArea, busy: () => !!job, current: () => job, cancel: () => { if (job) job.cancel = true; } };
+  })();
+
+  function formatBytes(b) {
+    if (b < 1024 * 1024) return Math.max(1, Math.round(b / 1024)) + ' KB';
+    if (b < 1024 * 1024 * 1024) return (b / 1024 / 1024).toFixed(b < 10 * 1024 * 1024 ? 1 : 0) + ' MB';
+    return (b / 1024 / 1024 / 1024).toFixed(1) + ' GB';
+  }
+
+  let storageInfo = null;
+  const offlinePage = {
+    title: 'Offline Maps',
+    render() {
+      const d = loadOffline();
+      const job = Offline.current();
+      const rows = d.areas.map((a) => {
+        const total = a.tiles || areaTiles(a).length;
+        const next = job && job.id === a.id ? job.next : a.next || 0;
+        const pct = Math.min(1, next / total);
+        const partsLeft = Math.ceil((total - next) / PART_TILES);
+        const status = job && job.id === a.id ? Math.round(pct * 100) + '% · ' + formatBytes(a.bytes || 0)
+          : a.done ? 'Saved · ' + formatBytes(a.bytes || 0)
+            : next ? Math.round(pct * 100) + '% saved · ' + partsLeft + (partsLeft === 1 ? ' part' : ' parts') + ' left'
+              : 'About ' + Math.max(1, Math.ceil(total / PART_TILES)) + (Math.ceil(total / PART_TILES) > 1 ? ' parts' : ' part') + ' · ~' + formatBytes(total * 22000);
+        return '<div class="cell offline-cell">' +
+          '<span class="cell-icon" style="background:var(' + (a.done ? '--green' : '--blue') + ')">' + (a.done ? ICON.check : ICON.export) + '</span>' +
+          '<span class="find-main"><span>' + esc(a.name) + '</span><small data-progress-text="' + a.id + '">' + esc(status) + '</small>' +
+            (!a.done ? '<span class="progress-line" data-progress="' + a.id + '" style="--p:' + pct.toFixed(3) + '"></span>' : '') + '</span>' +
+          (job && job.id === a.id ? '<button type="button" class="pill" data-action="pause" data-id="' + a.id + '">Pause</button>'
+            : !a.done ? '<button type="button" class="pill primary" data-action="download" data-id="' + a.id + '"' + (job ? ' disabled' : '') + '>' + (next ? 'Continue' : 'Download') + '</button>' : '') +
+          '<button type="button" class="pill icon-only" data-action="remove" data-id="' + a.id + '" aria-label="Delete ' + esc(a.name) + '">' + ICON.trash + '</button>' +
+          '</div>';
+      }).join('');
+      const used = storageInfo ? formatBytes(storageInfo.usage || 0) + ' used' + (storageInfo.quota ? ' of ' + formatBytes(storageInfo.quota) + ' available' : '') : '';
+      return '<div class="page-pad">' +
+        '<p class="group-footer intro">Save the states you’ll drive through while you’re on Wi-Fi. The street map then works there with no signal. Satellite photos need a connection.</p>' +
+        (rows ? group(rows, 'Saved Areas') : '') +
+        group(
+          cell({ action: 'addState', icon: 'map', color: 'var(--teal)', label: 'Save a State or Province', chevron: true }) +
+          cell({ action: 'addHere', icon: 'pin', color: 'var(--blue)', label: 'Save Every Street Around Me' }),
+          'Add', 'A state includes highways, main roads and every town. “Around me” saves every street within about 10 miles of where you are. Big states download in parts of up to 3,000 map tiles; tap Continue to start each part.') +
+        (used ? '<p class="group-footer">' + esc(used) + ' on this phone.</p>' : '') +
+        '<p class="group-footer">Map data © OpenStreetMap contributors, tiles from OpenFreeMap (© OpenMapTiles).</p>' +
+        '</div>';
+    },
+    mounted() {
+      if (navigator.storage && navigator.storage.estimate && !storageInfo) {
+        navigator.storage.estimate().then((e) => { storageInfo = e; Sheet.refresh(); }).catch(() => {});
+      }
+    },
+    actions: {
+      addState: () => Sheet.push(statePickerPage),
+      addHere: async () => {
+        if (!navigator.onLine) { toast({ text: 'Connect to the internet to download maps.' }); return; }
+        if (!state.settings.location || !Loc.supported()) { toast({ text: 'Turn on location in ☰ › Settings first.', duration: 3500 }); return; }
+        const last = Loc.last();
+        let me = Loc.fresh() || (last && Date.now() - last.t < 10 * 60000 ? last : null);
+        if (!me) {
+          state.ui.locAsked = true;
+          toast({ text: 'Finding your location…', duration: 2500 });
+          me = await new Promise((res) => {
+            navigator.geolocation.getCurrentPosition((pos) => res({ lat: pos.coords.latitude, lon: pos.coords.longitude, t: Date.now() }),
+              () => res(null), { enableHighAccuracy: true, timeout: 20000, maximumAge: 60000 });
+          });
+          if (!me) { toast({ text: 'Couldn’t find your location. Check Location Services for this app.', duration: 4500 }); return; }
+          Loc.start();
+        }
+        const near = placeOf(me);
+        const name = 'Around ' + (near && near.city ? near.city.name + ', ' + near.city.region : fmtCoord(me));
+        const r = 16;
+        const dLat = r / 111, dLon = r / (111 * Math.cos((me.lat * Math.PI) / 180));
+        const a = Offline.addArea({ id: 'here-' + Date.now().toString(36), kind: 'around', name, center: [me.lon, me.lat], radiusKm: r,
+          bbox: [me.lon - dLon, me.lat - dLat, me.lon + dLon, me.lat + dLat], maxZoom: 14, next: 0, bytes: 0, done: false });
+        Sheet.refresh();
+        Offline.runPart(a);
+      },
+      download: (el) => {
+        if (!navigator.onLine) { toast({ text: 'Connect to the internet to download maps.' }); return; }
+        const a = loadOffline().areas.find((x) => x.id === el.dataset.id);
+        if (a) Offline.runPart(a);
+      },
+      pause: () => Offline.cancel(),
+      remove: async (el) => {
+        const a = loadOffline().areas.find((x) => x.id === el.dataset.id);
+        if (!a) return;
+        const r = await showAlert({ title: 'Delete ' + a.name + '?', message: 'The map for this area will need a connection again.',
+          buttons: [{ label: 'Cancel', style: 'cancel', value: false }, { label: 'Delete', style: 'destructive', value: true }] });
+        if (!r.value) return;
+        if (Offline.current() && Offline.current().id === a.id) Offline.cancel();
+        await Offline.removeArea(a.id);
+        storageInfo = null;
+        Sheet.refresh();
+      },
+    },
+  };
+
+  const statePickerPage = {
+    title: 'Choose a State',
+    render() {
+      const saved = new Set(loadOffline().areas.filter((a) => a.kind === 'state').map((a) => a.code));
+      return '<div class="page-pad">' +
+        group(SORTED_PLATES.map((p) =>
+          '<button type="button" class="cell" data-action="pick" data-code="' + p.abbr + '"' + (saved.has(p.abbr) ? ' disabled' : '') + '>' +
+            '<span class="plate-badge small">' + p.abbr + '</span><span class="cell-label">' + esc(p.name) + '</span>' +
+            (saved.has(p.abbr) ? '<span class="cell-value">Added</span>' : '<span class="cell-chevron">' + ICON.plus + '</span>') +
+          '</button>').join('')) +
+        '</div>';
+    },
+    actions: {
+      pick: (el) => {
+        const code = el.dataset.code;
+        const a = Offline.addArea({ id: 'st-' + code, kind: 'state', code, name: PLATE_BY_ABBR[code].name, bbox: stateBox(code), maxZoom: 10, next: 0, bytes: 0, done: false });
+        a.tiles = areaTiles(a).length;
+        const d = loadOffline(); d.areas = d.areas.map((x) => (x.id === a.id ? a : x)); saveOffline(d);
+        Sheet.pop();
+        if (navigator.onLine) Offline.runPart(a);
+      },
+    },
+  };
+
+  /** The map: the street map where possible, the built-in outline map otherwise. */
+  const MapView = {
+    async open(opts) {
+      if (GLMap.available() && await GLMap.open(opts)) return;
+      SvgMap.open(opts);
+    },
+    close() { GLMap.close(); SvgMap.close(); },
+    isOpen: () => GLMap.isOpen() || SvgMap.isOpen(),
+    refresh() { GLMap.refresh(); SvgMap.refresh(); },
+    refreshRoute() { GLMap.refreshRoute(); SvgMap.refreshRoute(); },
+    onFix(l) { GLMap.onFix(l); SvgMap.onFix(l); },
+    view: () => SvgMap.view(),
+  };
 
   /* ---------- Find details (map card + detail page) ---------- */
 
@@ -3931,6 +5051,67 @@
     if (Sheet.isOpen()) Sheet.push(page); else Sheet.open(page);
   }
 
+
+  /* ---------- Trip timeline ---------- */
+
+  const speed = (kmh) => (kmh == null ? '—' : units() === 'km' ? Math.round(kmh) + ' km/h' : Math.round(kmh * 0.621371) + ' mph');
+  const cityShort = (loc) => {
+    const p = placeOf(loc);
+    return p && p.city ? p.city.name + ', ' + p.city.region : fmtCoord(loc);
+  };
+
+  function timelinePage(gameId) {
+    return {
+      title: 'Timeline',
+      render() {
+        const game = gameById(state, gameId);
+        if (!game) return '<div class="page-pad"><p class="group-footer">This game was deleted.</p></div>';
+        const tl = buildTimeline(game);
+        const a = tl.analysis;
+        if (!tl.days.length) {
+          return '<div class="page-pad"><div class="empty-big">' + ICON.car + '<h3>Your trip will show up here</h3><p>Drives, stops and the plates you spot along the way, day by day. Keep the app open while you ride to record the route.</p></div></div>';
+        }
+        const badges = (list) => list.length ? '<div class="tl-plates">' + list.map((x) =>
+          '<button type="button" class="plate-badge small" data-action="detail" data-abbr="' + x + '" aria-label="' + esc(plateName(x)) + '">' + x + '</button>').join('') + '</div>' : '';
+        const range = (it) => formatTime(it.start) + (it.end - it.start >= 60000 ? ' – ' + formatTime(it.end) : '');
+        const row = (it) => {
+          if (it.type === 'drive') {
+            return '<div class="tl-item drive"><span class="tl-icon blue">' + ICON.car + '</span><div class="tl-body">' +
+              '<strong>Drove ' + esc(dist(it.km)) + '</strong>' +
+              '<span>' + esc(cityShort(it.from) + ' → ' + cityShort(it.to)) + '</span>' +
+              '<small>' + esc(range(it) + ' · ' + formatGap(it.ms) + ' · avg ' + speed(it.avgKmh) + (it.topKmh ? ' · top ' + speed(it.topKmh) : '')) + '</small>' +
+              badges(it.plates) + '</div></div>';
+          }
+          if (it.type === 'stop') {
+            const night = it.kind === 'overnight';
+            return '<div class="tl-item stop"><span class="tl-icon ' + (night ? 'indigo' : 'orange') + '">' + (night ? ICON.moon : ICON.cup) + '</span><div class="tl-body">' +
+              '<strong>' + (night ? 'Overnight in ' : 'Stopped in ') + esc(cityShort(it)) + '</strong>' +
+              '<small>' + esc(range(it) + ' · ' + formatGap(it.ms)) + '</small>' + badges(it.plates) + '</div></div>';
+          }
+          return '<div class="tl-item find"><span class="tl-icon green">' + ICON.check + '</span><div class="tl-body">' +
+            '<strong>Spotted ' + esc(it.plates.map(plateName).join(', ')) + '</strong><small>' + esc(formatTime(it.start)) + '</small>' + badges(it.plates) + '</div></div>';
+        };
+        const start = tl.days[0].ts;
+        return '<div class="page-pad">' +
+          '<div class="tiles tl-summary">' +
+            tile('Driving Time', a.drivingMs ? formatGap(a.drivingMs) : '—') +
+            tile('Distance', dist(tl.days.reduce((x, d) => x + d.km, 0))) +
+            tile('Average Speed', speed(a.avgKmh)) +
+            tile('Top Speed', speed(a.topKmh)) +
+          '</div>' +
+          tl.days.map((d) => {
+            const n = Math.round((startOfDay(d.ts) - startOfDay(start)) / 864e5) + 1;
+            return '<h3 class="group-header">Day ' + n + ' · ' + esc(new Date(d.ts).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })) +
+              '<span class="gh-right">' + esc((d.km >= 0.5 ? dist(d.km) + ' · ' : '') + d.plates + (d.plates === 1 ? ' plate' : ' plates')) + '</span></h3>' +
+              '<div class="cell-group timeline">' + d.items.map(row).join('') + '</div>';
+          }).join('') +
+          '<p class="group-footer">The route is recorded while the app is open on screen. Stops are times you stayed in one place for 12 minutes or more.</p>' +
+          '</div>';
+      },
+      actions: { detail: (el) => Sheet.push(detailPage(gameId, el.dataset.abbr)) },
+    };
+  }
+
   /* ---------- Trip recap ---------- */
 
   function tile(label, value, sub, cls) {
@@ -3964,6 +5145,9 @@
         if (r.homeFinds) tiles.push(tile('Spotted at Home', String(r.homeFinds), r.homeFinds === 1 ? 'plate in its own state' : 'plates in their own state'));
         tiles.push(tile('Canada', r.canada + ' of 2', r.canada === 2 ? 'Bonjour!' : ''));
         if (r.spotters.length) tiles.push(tile('Top Spotter', r.spotters[0].name, r.spotters[0].count + ' plates'));
+        const ta = analyzeTrip(game);
+        if (ta.topKmh) tiles.push(tile('Top Speed', speed(ta.topKmh), 'avg ' + speed(ta.avgKmh)));
+        if (ta.drivingMs) tiles.push(tile('Time Driving', formatGap(ta.drivingMs), ta.stops.length + (ta.stops.length === 1 ? ' stop' : ' stops')));
 
         const missing = SORTED_PLATES.filter((p) => !game.found[p.abbr]);
         const status = game.endedAt ? 'Finished ' + formatFoundTime(game.endedAt, now) : r.complete ? 'All 53 found!' : 'In progress';
@@ -3989,6 +5173,7 @@
           '<div class="btn-stack">' +
             '<button type="button" class="btn primary" data-action="shareImage">' + ICON.share + 'Share Recap Picture</button>' +
             '<button type="button" class="btn secondary" data-action="openMap">' + ICON.map + 'Open Trip Map</button>' +
+            '<button type="button" class="btn secondary" data-action="timeline">' + ICON.car + 'Day-by-Day Timeline</button>' +
           '</div>' +
           '</div>';
       },
@@ -3996,6 +5181,7 @@
         detail: (el) => Sheet.push(detailPage(gameId, el.dataset.abbr)),
         openMap: () => MapView.open({ gameId }),
         shareImage: () => shareRecapImage(gameId),
+        timeline: () => Sheet.push(timelinePage(gameId)),
       },
     };
   }
@@ -4438,7 +5624,7 @@
 
   // Hooks used by the automated browser tests.
   root.PlateApp = {
-    getState: () => clone(state), resetFlow, Sheet, Scanner, MapView, Loc,
+    getState: () => clone(state), resetFlow, Sheet, Scanner, MapView, SvgMap, GLMap, Offline, Loc,
     setState: (s) => { state = sanitizeState(s); commit(); },
   };
 })(typeof window !== 'undefined' ? window : globalThis);
