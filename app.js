@@ -15,7 +15,7 @@
    * 1. CORE
    * ===================================================================== */
 
-  const APP_VERSION = '1.7.0';
+  const APP_VERSION = '1.7.1';
   const SCHEMA_VERSION = 2;
   const STORAGE_KEY = 'plateSpotter.state';
   const MILESTONES = [10, 25, 50];
@@ -1430,6 +1430,7 @@
     const startedAt = start.length ? Math.min(...start) : null;
     const endedAt = game.endedAt || null;
     const pts = routePoints(game);
+    const trip = analyzeTrip(game);
     // A finished trip ends when it was finished; one in progress, at its latest find or GPS point.
     const lastSeen = Math.max(last ? last.ts : 0, pts.length ? pts[pts.length - 1].t : 0);
     const end = endedAt || lastSeen || now;
@@ -1472,7 +1473,7 @@
       complete: n === TOTAL, finished: !!endedAt,
       startedAt, endedAt, durationMs: startedAt ? Math.max(0, end - startedAt) : null,
       days: startedAt ? Math.round((startOfDay(end) - startOfDay(startedAt)) / 864e5) + 1 : 0,
-      distanceKm: routeDistanceKm(pts), route: pts,
+      distanceKm: routeDistanceKm(pts), route: pts, trip,
       regions: [...regions].sort((a, b) => (PLATE_BY_ABBR[a] ? PLATE_BY_ABBR[a].name : a).localeCompare(PLATE_BY_ABBR[b] ? PLATE_BY_ABBR[b].name : b)),
       bestDay, fastest, longest, farthest,
       homeFinds: finds.filter((f) => f.inHome).length,
@@ -2966,13 +2967,13 @@
 
     // Progress card.
     const left = TOTAL - n;
-    const pct = Math.round((n / TOTAL) * 100);
     $('progressCount').textContent = String(n);
     $('navSub').textContent = n + ' of ' + TOTAL;
     $('pcBig').textContent = n === TOTAL ? 'All 53 found!' : n === 0 ? 'Let’s find some plates!' : left + (left === 1 ? ' plate' : ' plates') + ' to go!';
     $('progressPct').textContent = n === TOTAL ? 'Every state, DC, Ontario and Québec!'
       : n === 0 ? 'Tap a plate below, or type its name.'
-        : pct + '% there' + (n >= 50 ? ' · almost done!' : n >= 25 ? ' · eyes peeled!' : '');
+        : n >= 50 ? 'Almost there, eyes peeled!'
+          : (() => { const next = [10, 25, 50].find((m) => m > n); const k = next - n; return k + ' more to the next ★'; })();
     const chips = [];
     if (s.today) chips.push(CHIP.bolt + '<span>' + s.today + ' today</span>');
     if (s.latest) chips.push(CHIP.clock + '<span>' + esc(PLATE_BY_ABBR[s.latest.abbr].name) + ' · ' + esc(ago(s.latest.ts, now)) + '</span>');
@@ -3602,19 +3603,15 @@
       const ap = { system: 'System', light: 'Light', dark: 'Dark' }[state.settings.appearance];
       return '<h1 class="page-title">More</h1>' +
         '<div class="cell-group first">' +
-          cell({ action: 'shareGame', icon: 'qr', color: 'var(--accent)', label: 'Share This Game', value: 'QR code', chevron: true }) +
-          cell({ action: 'scan', icon: 'scan', color: 'var(--blue)', label: 'Scan a Game Code' }) +
-          cell({ action: 'pasteLink', icon: 'link', color: 'var(--teal)', label: 'Paste Game Link' }) +
-          cell({ action: 'shareApp', icon: 'share', color: 'var(--green)', label: 'Invite Someone' }) +
+          cell({ action: 'shareGame', icon: 'qr', color: 'var(--accent)', label: 'Share This Trip', chevron: true }) +
+          cell({ action: 'join', icon: 'scan', color: 'var(--blue)', label: 'Join a Trip' }) +
+          cell({ action: 'shareApp', icon: 'share', color: 'var(--green)', label: 'Share the App' }) +
         '</div>' +
-        '<p class="group-footer">Hand your progress to a passenger with a QR code. Invite Someone sends a link for a fresh game.</p>' +
         group(
           (state.game.endedAt ? '' : toggleCell('keepAwake', 'Keep Screen On', state.settings.keepAwake, false, 'sun', 'var(--orange)')) +
-          toggleCell('roadFill', 'Fill Gaps Along Roads', state.settings.roadFill, false, 'car', 'var(--blue)') +
           cell({ action: 'offlineMaps', icon: 'download', color: 'var(--green)', label: 'Offline Maps', chevron: true }),
-          'While Driving', 'Keep Screen On stops your iPhone from locking, so the route keeps recording. Keep it plugged in.') +
+          'While Driving', state.game.endedAt ? '' : 'Keeps the route recording. Keep your phone plugged in.') +
         group(
-          cell({ action: 'settings', icon: 'moon', color: 'var(--r-west)', label: 'Appearance', value: ap, chevron: true }) +
           cell({ action: 'settings', icon: 'gear', color: 'var(--gray)', label: 'Settings', chevron: true }) +
           cell({ action: 'export', icon: 'export', color: 'var(--gray)', label: 'Export Backup' }) +
           cell({ action: 'import', icon: 'import', color: 'var(--gray)', label: 'Import Backup' }),
@@ -3633,6 +3630,7 @@
       import: () => fileInput.click(),
       scan: () => Scanner.open(),
       pasteLink: pasteGameLink,
+      join: () => Scanner.open(),
       settings: () => Sheet.push(settingsPage),
       restore: restoreFlow,
       reset: resetFlow,
@@ -3644,34 +3642,7 @@
       (sub ? '<small>' + esc(sub) + '</small>' : '') + '</span></div>';
   }
 
-  const statsPage = {
-    title: 'Statistics',
-    render() {
-      const now = Date.now();
-      const s = computeStats(state.game, now);
-      const c = 2 * Math.PI * 52;
-      const plate = (x) => (x ? PLATE_BY_ABBR[x.abbr].name : '—');
-      return '<div class="page-pad">' +
-        '<div class="stats-hero">' +
-          '<svg class="big-ring" viewBox="0 0 120 120" aria-hidden="true"><circle cx="60" cy="60" r="52" class="ring-track"/>' +
-          '<circle cx="60" cy="60" r="52" class="ring-fill" style="stroke-dasharray:' + c.toFixed(2) + ';stroke-dashoffset:' + (c * (1 - s.found / TOTAL)).toFixed(2) + '"/></svg>' +
-          '<div class="stats-hero-text"><strong>' + s.percent + '%</strong><span>' + s.found + ' of ' + TOTAL + '</span></div>' +
-        '</div>' +
-        group(
-          statRow('Total Found', s.found + ' of ' + TOTAL) +
-          statRow('Percent Complete', s.percent + '%') +
-          statRow('Still Looking', String(s.remaining)) +
-          statRow('Found Today', String(s.today))) +
-        group(
-          statRow('US States + DC', s.us + ' of ' + s.usTotal) +
-          statRow('Canada', s.canada + ' of ' + s.canadaTotal)) +
-        group(
-          statRow('First Plate', plate(s.first), s.first ? formatFoundTime(s.first.ts, now) : '') +
-          statRow('Most Recent', plate(s.latest), s.latest ? formatFoundTime(s.latest.ts, now) : '') +
-          statRow('Game Running', formatDuration(s.runningMs), s.startedAt ? 'since ' + formatFoundTime(s.startedAt, now) : 'starts with your first plate')) +
-        '</div>';
-    },
-  };
+
 
   function toggleCell(action, label, on, disabled, icon, color) {
     return '<button type="button" class="cell toggle-cell" role="switch" aria-checked="' + on + '" data-action="' + action + '"' + (disabled ? ' disabled' : '') + '>' +
@@ -3685,7 +3656,7 @@
       unsupported: 'This browser can’t share your location.',
       off: 'Finds are saved without a location.',
       denied: 'Location access is turned off for this app. On your iPhone, open Settings › Privacy & Security › Location Services › Safari Websites and choose “While Using the App”.',
-      on: 'Each find saves where you were. The route is recorded only while the app is open on screen. Everything stays on this phone.',
+      on: 'Each find saves where you were. Everything stays on this phone.',
       waiting: 'Waiting for permission. If nothing happens, check Settings › Privacy & Security › Location Services › Safari Websites.',
       notyet: 'You’ll be asked for permission when you find your next plate.',
     }[st];
@@ -3693,19 +3664,11 @@
       '<div class="cell-group">' +
         toggleCell('locToggle', 'Save Location With Finds', state.settings.location, st === 'unsupported') +
         toggleCell('trackToggle', 'Record Route While Open', state.settings.track && state.settings.location, !state.settings.location) +
-      '</div>' +
-      '<p class="group-footer">' + esc(msg) + '</p>' +
-      '<h3 class="group-header">While Driving</h3>' +
-      '<div class="cell-group">' +
-        toggleCell('keepAwake', 'Keep Screen On', state.settings.keepAwake) +
         toggleCell('roadFill', 'Fill Gaps Along Roads', state.settings.roadFill) +
       '</div>' +
-      '<p class="group-footer">iPhone pauses location when the screen locks. Keep Screen On stops that while the app is open; keep the phone plugged in. ' +
-        'When the app was closed, Fill Gaps Along Roads draws the roads you most likely drove (dotted on the map), once you have signal.</p>' +
-      '<p class="group-footer">Road routes: <a href="https://routing.openstreetmap.de/about.html" target="_blank" rel="noopener">OSRM server by FOSSGIS e.V.</a> ' +
-        'Data © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors (ODbL), ' +
-        '<a href="https://www.openstreetmap.org/fixthemap" target="_blank" rel="noopener">report a map error</a>. ' +
-        'Only the two ends of each gap are sent. App contact: <a href="mailto:' + CONTACT_EMAIL + '">' + CONTACT_EMAIL + '</a></p>' +
+      '<p class="group-footer">' + esc(msg) + '</p>' +
+      '<p class="group-footer small">Fill Gaps draws the roads you most likely drove while the app was closed (dotted on the map). Routes from ' +
+        '<a href="https://routing.openstreetmap.de/about.html" target="_blank" rel="noopener">FOSSGIS e.V.</a>, data © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors.</p>' +
       '<h3 class="group-header">Distances</h3>' +
       '<div class="cell-group pad">' + segmented('units', [['mi', 'Miles'], ['km', 'Kilometers']], state.settings.units) + '</div>';
   }
@@ -3718,22 +3681,14 @@
   const settingsPage = {
     title: 'Settings',
     render() {
-      const persist = persistStatus === 'granted' ? 'Protected' : persistStatus === 'denied' ? 'Standard' : 'Checking…';
       return '<div class="page-pad">' +
         '<h3 class="group-header">Appearance</h3>' +
         '<div class="cell-group pad">' + segmented('appearance', [['system', 'System'], ['light', 'Light'], ['dark', 'Dark']], state.settings.appearance) + '</div>' +
-        '<p class="group-footer">System follows your iPhone’s Light/Dark setting.</p>' +
         locationSettings() +
         '<h3 class="group-header">Sort Found Plates</h3>' +
         '<div class="cell-group pad">' + segmented('foundSort', [['alpha', 'A to Z'], ['recent', 'Recently Found']], state.settings.foundSort) + '</div>' +
-        group(statRow('Saved On', 'This device') + statRow('Storage', persist), 'Your Data',
-          'Progress saves automatically after every change. Use Export Backup now and then for extra safety.') +
+        '<p class="group-footer">Progress saves automatically on this phone. Export a backup before a long trip.</p>' +
         '</div>';
-    },
-    mounted() {
-      if (persistStatus === 'unknown' && navigator.storage && navigator.storage.persisted) {
-        navigator.storage.persisted().then((p) => { persistStatus = p ? 'granted' : 'denied'; Sheet.refresh(); }).catch(() => {});
-      }
     },
     actions: {
       appearance: (el) => { state.settings.appearance = el.dataset.value; applyTheme(); commit(); },
@@ -3751,7 +3706,7 @@
   };
 
   const sharePage = {
-    title: 'Share Game',
+    title: 'Share Trip',
     render() {
       Live.ensureOn();
       const link = gameLink();
@@ -3768,9 +3723,8 @@
           '<button type="button" class="btn primary" data-action="share">' + ICON.share + 'Share Link</button>' +
           '<button type="button" class="btn secondary" data-action="copy">' + ICON.link + 'Copy Link</button>' +
         '</div>' +
-        '<div class="live-note">' + ICON.live + '<span><strong>This is a live trip.</strong> Everyone who joins with this code or link sees plates found on any phone within a few seconds.</span></div>' +
-        '<p class="group-footer"><strong>Passenger has the app?</strong> They open The License Plate Game from their Home Screen, tap the scan button at the top of the Plates screen, and point it at this code.</p>' +
-        '<p class="group-footer"><strong>Sending a link instead?</strong> They copy the link from Messages, open the app, and tap More › Paste Game Link. Tapping the link itself opens Safari, which keeps a separate game.</p>' +
+        '<div class="live-note">' + ICON.live + '<span><strong>Live trip:</strong> every phone that joins sees new finds within seconds.</span></div>' +
+        '<p class="group-footer">On the other phone, open the app from the Home Screen, go to More › Join a Trip, and scan this code. A texted link works too: copy it, then tap Paste a Link Instead.</p>' +
         '</div>';
     },
     actions: {
@@ -4051,6 +4005,12 @@
   function fmtCoord(l) {
     return Math.abs(l.lat).toFixed(4) + '° ' + (l.lat >= 0 ? 'N' : 'S') + ', ' + Math.abs(l.lon).toFixed(4) + '° ' + (l.lon >= 0 ? 'E' : 'W');
   }
+  function fmtWhenShort(ts) {
+    const d = new Date(ts), now = new Date();
+    const day = d.toDateString() === now.toDateString() ? 'Today' : d.toDateString() === new Date(now.getTime() - 864e5).toDateString() ? 'Yesterday'
+      : d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
+    return day + ' ' + formatTime(ts);
+  }
   function fmtWhenLong(ts) {
     const d = new Date(ts);
     return d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }) + ' at ' + formatTime(ts);
@@ -4146,7 +4106,7 @@
     let b;
     if (opts.focus) {
       const [x, y] = Geo.project(opts.focus.lon, opts.focus.lat);
-      b = [x - 40, y - 26, x + 40, y + 26];
+      b = [x - 85, y - 55, x + 85, y + 55];
     } else {
       b = interestBounds(recap);
     }
@@ -4167,12 +4127,31 @@
       if (hl) top = c; else pins += c;
     });
     pins += top; // the highlighted pin goes on top
+    // State names for context, and the town by the highlighted pin.
+    let labels = '';
+    if (opts.focus) {
+      const x0 = cx - vw / 2, y0 = cy - vh / 2;
+      PLATES.forEach((q) => {
+        const c = Geo.centroid(q.abbr);
+        if (!c) return;
+        const [x, y] = Geo.project(c[0], c[1]);
+        if (x < x0 + 16 * sc || x > x0 + vw - 16 * sc || y < y0 + 12 * sc || y > y0 + vh - 12 * sc) return;
+        labels += '<text class="mini-state" x="' + x.toFixed(1) + '" y="' + y.toFixed(1) + '" font-size="' + (12 * sc).toFixed(2) + '">' + q.abbr + '</text>';
+      });
+      const pl = placeOf(opts.focus);
+      if (pl && pl.city) {
+        const [x, y] = Geo.project(opts.focus.lon, opts.focus.lat);
+        labels += '<text class="mini-town" x="' + (x + 10 * sc).toFixed(1) + '" y="' + (y + 4.5 * sc).toFixed(1) + '" font-size="' + (14 * sc).toFixed(2) + '" stroke-width="' + (3.5 * sc).toFixed(2) + '">' + esc(pl.city.name) + '</text>';
+      }
+    }
     return '<button type="button" class="mini-map" data-action="openMap"' + (opts.abbr ? ' data-abbr="' + opts.abbr + '"' : '') + ' aria-label="Open the trip map">' +
       '<svg viewBox="' + vb + '" preserveAspectRatio="xMidYMid slice" aria-hidden="true">' +
         '<rect class="map-sea" x="-3000" y="-3000" width="6000" height="6000"/>' +
         baseMapSVG(found) +
         (recap.route.length > 1 ? '<path class="route" d="' + routePath(recap.route) + '" stroke-width="' + (2 * sc).toFixed(2) + '"/>' : '') +
+        (labels ? labels.split('<text class="mini-town"')[0] : '') +
         pins +
+        (labels.includes('mini-town') ? '<text class="mini-town"' + labels.split('<text class="mini-town"')[1] : '') +
       '</svg>' +
       '<span class="mini-map-label">' + ICON.map + 'Open Map</span>' +
       '</button>';
@@ -4310,7 +4289,8 @@
       const missing = recap.found - located.length;
       chip.textContent = recap.found === 0 ? 'Plates you find will appear here'
         : located.length === 0 ? 'No locations saved yet'
-          : located.length + ' on the map' + (missing ? ' · ' + missing + ' without a location' : '');
+          : missing ? missing + ' without a location' : '';
+      chip.hidden = !chip.textContent;
       $('mapLocate').hidden = !(id === state.game.id && Loc.supported());
       return true;
     }
@@ -4361,10 +4341,9 @@
           '<div class="map-card-title"><strong>' + esc(p.name) + '</strong><span>#' + f.n + ' · ' + esc(formatFoundTime(f.ts, Date.now())) + '</span></div>' +
           '<button type="button" class="map-card-close" data-map="deselect" aria-label="Close">' + ICON.close + '</button>' +
         '</div>' +
-        '<div class="map-card-body">' + findFacts(game, recap, f, { compact: !expanded }) + '</div>' +
+        '<div class="map-card-body">' + findFacts(game, recap, f, { extras: true }) + '</div>' +
         '<div class="map-card-foot">' +
           '<button type="button" class="pill" data-map="prev" aria-label="Previous plate"' + (n <= 0 ? ' disabled' : '') + '>' + ICON.chevronLeft + '</button>' +
-          '<button type="button" class="pill wide" data-map="more">' + (expanded ? 'Show Less' : 'Show More') + '</button>' +
           '<button type="button" class="pill wide" data-map="details">Details</button>' +
           '<button type="button" class="pill" data-map="next" aria-label="Next plate"' + (n >= located.length - 1 ? ' disabled' : '') + '>' + ICON.chevronRight + '</button>' +
         '</div>';
@@ -4919,7 +4898,8 @@
       const missing = recap.found - located.length;
       chip.textContent = recap.found === 0 ? 'Plates you find will appear here'
         : located.length === 0 ? 'No locations saved yet'
-          : located.length + ' on the map' + (missing ? ' · ' + missing + ' without a location' : '');
+          : missing ? missing + ' without a location' : '';
+      chip.hidden = !chip.textContent;
       $('mapLocate').hidden = !(id === state.game.id && Loc.supported());
       $('glPlay').hidden = located.length + recap.route.length < 2;
       return true;
@@ -5015,10 +4995,9 @@
           '<div class="map-card-title"><strong>' + esc(p.name) + '</strong><span>#' + f.n + ' · ' + esc(formatFoundTime(f.ts, Date.now())) + '</span></div>' +
           '<button type="button" class="map-card-close" data-map="deselect" aria-label="Close">' + ICON.close + '</button>' +
         '</div>' +
-        '<div class="map-card-body">' + findFacts(game, recap, f, { compact: !expanded }) + '</div>' +
+        '<div class="map-card-body">' + findFacts(game, recap, f, { extras: true }) + '</div>' +
         '<div class="map-card-foot">' +
           '<button type="button" class="pill" data-map="prev" aria-label="Previous plate"' + (n <= 0 ? ' disabled' : '') + '>' + ICON.chevronLeft + '</button>' +
-          '<button type="button" class="pill wide" data-map="more">' + (expanded ? 'Show Less' : 'Show More') + '</button>' +
           '<button type="button" class="pill wide" data-map="details">Details</button>' +
           '<button type="button" class="pill" data-map="next" aria-label="Next plate"' + (n >= located.length - 1 ? ' disabled' : '') + '>' + ICON.chevronRight + '</button>' +
         '</div>';
@@ -5557,7 +5536,34 @@
       (sub ? '<small>' + esc(sub) + '</small>' : '') + '</span></div>';
   }
 
-  /** The interesting facts about one find. */
+  const FIRST_LABEL = { west: 'Western', midwest: 'Midwest', south: 'Southern', northeast: 'Northeast', canada: 'Canadian' };
+
+  /** How unusual a find is, from how far the plate is from home. */
+  function rarityOf(f) {
+    if (f.homeKm == null) return null;
+    if (f.inHome) return { tier: 1, label: 'Local plate' };
+    if (f.abbr === 'AK' || f.abbr === 'HI' || f.homeKm >= 2000) return { tier: 4, label: 'Rare find!' };
+    if (f.homeKm >= 900) return { tier: 3, label: 'Long way from home' };
+    return { tier: 2, label: 'From nearby' };
+  }
+
+  /** The fun little badges for one find: rarity, firsts, quick doubles. */
+  function findBadges(recap, f) {
+    const out = [];
+    const r = rarityOf(f);
+    if (r) out.push({ cls: 'r' + r.tier, text: '★'.repeat(r.tier) + ' ' + r.label });
+    if (f.n === 1) out.push({ cls: 'first', text: 'First plate of the trip!' });
+    else {
+      const reg = regionOf(f.abbr);
+      const earlier = recap.finds.some((x) => x.n < f.n && regionOf(x.abbr) === reg);
+      if (!earlier) out.push({ cls: 'first', text: 'First ' + FIRST_LABEL[reg] + ' plate' });
+    }
+    if (f.gapMs != null && f.gapMs < 3 * 60000) out.push({ cls: 'quick', text: 'Quick double!' });
+    return out;
+  }
+  const badgesHTML = (list) => (list.length ? '<div class="find-badges">' + list.map((x) => '<span class="find-badge ' + x.cls + '">' + esc(x.text) + '</span>').join('') + '</div>' : '');
+
+  /** What's worth knowing about one find: where, how far from home, and what came before. */
   function findFacts(game, recap, f, opts) {
     opts = opts || {};
     const p = PLATE_BY_ABBR[f.abbr];
@@ -5565,33 +5571,16 @@
     const l = f.loc;
     if (l) {
       const place = placeOf(l);
-      rows.push(factRow('Spotted', placeLabel(l)));
-      if (place && place.where) rows.push(factRow('You Were In', regionName(place.where)));
+      rows.push(factRow('Spotted', place && place.city ? placeLabel(l) : (place && place.where ? 'In ' + regionName(place.where) : 'Location saved')));
       if (f.homeKm != null) {
-        rows.push(factRow('From Home', f.inHome ? 'Spotted in its home ' + (p.country === 'Canada' ? 'province' : p.abbr === 'DC' ? 'district' : 'state') : dist(f.homeKm) + ' from ' + p.name));
+        const home = p.country === 'Canada' ? 'province' : p.abbr === 'DC' ? 'district' : 'state';
+        rows.push(factRow('From Home', f.inHome ? 'In its home ' + home : dist(f.homeKm) + ' away'));
       }
-    } else {
-      rows.push(factRow('Spotted', 'No location saved'));
     }
-    if (f.gapMs != null) rows.push(factRow('After', formatGap(f.gapMs) + ' after ' + plateName(f.prev)));
-    else rows.push(factRow('Order', 'First plate of the trip!'));
-    if (f.note && f.note.by) rows.push(factRow('Spotted By', f.note.by));
-    if (opts.compact) return rows.slice(0, 3).join('');
-    rows.push(factRow('Found', fmtWhenLong(f.ts)));
-    rows.push(factRow('Trip Day', 'Day ' + f.day));
-    rows.push(factRow('Plate Number', '#' + f.n + ' of ' + recap.found + ' found'));
-    if (l) {
-      rows.push(factRow('Coordinates', fmtCoord(l)));
-      if (l.approx) rows.push(factRow('Accuracy', 'About 1 km (from a shared game)'));
-      else if (l.acc != null) rows.push(factRow('Accuracy', '± ' + (units() === 'km' ? l.acc + ' m' : Math.round(l.acc * 3.28084) + ' ft')));
-      if (l.alt != null) rows.push(factRow('Elevation', units() === 'km' ? l.alt.toLocaleString() + ' m' : Math.round(l.alt * 3.28084).toLocaleString() + ' ft'));
-      if (l.spd != null && l.spd > 0.5) rows.push(factRow('Your Speed', units() === 'km' ? Math.round(l.spd * 3.6) + ' km/h' : Math.round(l.spd * 2.23694) + ' mph'));
-      if (l.hd != null && l.spd > 0.5) rows.push(factRow('Heading', COMPASS[Math.round(l.hd / 45) % 8]));
-    }
-    rows.push(factRow('Nickname', p.nickname));
-    rows.push(factRow('Capital', p.capital));
-    if (f.note && f.note.text) rows.push(factRow('Note', f.note.text));
-    return rows.join('');
+    // The map card has room for three lines; it prefers who spotted it over the previous plate.
+    if (opts.extras && f.note && f.note.by) rows.push(factRow('Spotted By', f.note.by));
+    if (f.gapMs != null) rows.push(factRow('Previous Plate', plateName(f.prev) + ', ' + formatGap(f.gapMs).toLowerCase() + ' earlier'));
+    return (opts.extras ? rows.slice(0, 3) : rows).join('');
   }
 
   function formatGap(ms) {
@@ -5609,7 +5598,7 @@
 
   function detailPage(gameId, abbr) {
     return {
-      title: PLATE_BY_ABBR[abbr].name,
+      title: '',
       render() {
         const game = gameById(state, gameId);
         if (!game || !game.found[abbr]) {
@@ -5621,14 +5610,17 @@
         const note = game.notes[abbr] || {};
         const current = gameId === state.game.id;
         const spotters = knownSpotters().filter((n) => n !== note.by);
+        const ord = (n) => n + (n % 100 >= 11 && n % 100 <= 13 ? 'th' : ['th', 'st', 'nd', 'rd'][n % 10] || 'th');
+        const facts = findFacts(game, recap, f, {});
         return '<div class="page-pad">' +
           '<div class="detail-hero">' +
             '<span class="plate-art" style="--accent:var(--r-' + regionOf(p.abbr) + ')"><small>' + esc(p.nickname) + '</small><b>' + p.abbr + '</b><small>' + esc(p.name) + '</small></span>' +
             '<h2>' + esc(p.name) + (p.country === 'Canada' ? ' <span class="tag">Canada</span>' : '') + '</h2>' +
-            '<p>Found ' + esc(fmtWhenLong(f.ts)) + '</p>' +
+            '<p>' + ord(f.n) + ' plate · Day ' + f.day + ' · ' + esc(fmtWhenShort(f.ts)) + '</p>' +
+            badgesHTML(findBadges(recap, f)) +
           '</div>' +
           (f.loc ? miniMapHTML(game, recap, { focus: f.loc, abbr }) : '') +
-          '<div class="cell-group facts">' + findFacts(game, recap, f, {}) + '</div>' +
+          (facts ? '<div class="cell-group facts">' + facts + '</div>' : '') +
           (!f.loc ? '<p class="group-footer">' + (state.settings.location ? 'The phone couldn’t get a GPS fix in time for this one.' : 'Turn on location in More › Settings to save where you spot plates.') + '</p>' : '') +
           '<h3 class="group-header">Spotted By</h3>' +
           '<div class="cell-group pad">' +
@@ -5636,11 +5628,7 @@
             (spotters.length ? '<div class="chips">' + spotters.map((n) => '<button type="button" class="chip" data-action="pickSpotter" data-name="' + esc(n) + '">' + esc(n) + '</button>').join('') + '</div>' : '') +
           '</div>' +
           '<h3 class="group-header">Note</h3>' +
-          '<div class="cell-group pad"><textarea class="field" id="spotNote" rows="3" maxlength="300" placeholder="Anything fun about this one? A camper van, a funny bumper sticker…">' + esc(note.text || '') + '</textarea></div>' +
-          '<div class="btn-stack">' +
-            (f.loc ? '<button type="button" class="btn secondary" data-action="openMap" data-abbr="' + abbr + '">' + ICON.map + 'View on Map</button>' : '') +
-          '</div>' +
-          (f.loc ? group(cell({ action: 'removeLoc', label: 'Remove Location', cls: 'destructive centered' })) : '') +
+          '<div class="cell-group pad"><textarea class="field" id="spotNote" rows="2" maxlength="300" placeholder="A camper van? A funny bumper sticker?">' + esc(note.text || '') + '</textarea></div>' +
           (current ? group(cell({ action: 'unfind', label: 'Mark as Not Found', cls: 'destructive centered' })) : '') +
           '</div>';
       },
@@ -5666,15 +5654,6 @@
           input.value = el.dataset.name;
           input.dispatchEvent(new Event('input'));
           Sheet.refresh();
-        },
-        removeLoc: async () => {
-          const r = await showAlert({
-            title: 'Remove location?', message: 'The plate stays found. Only where you spotted it is removed.',
-            buttons: [{ label: 'Cancel', style: 'cancel', value: false }, { label: 'Remove', style: 'destructive', value: true }],
-          });
-          if (!r.value) return;
-          state = updateGame(state, gameId, (g) => { delete g.locs[abbr]; });
-          commit();
         },
         unfind: () => { Sheet.pop(); unfindPlate(abbr); },
       },
@@ -5714,8 +5693,7 @@
             return '<div class="tl-item drive"><span class="tl-icon blue">' + ICON.car + '</span><div class="tl-body">' +
               '<strong>Drove ' + esc(dist(it.km)) + '</strong>' +
               '<span>' + esc(cityShort(it.from) + ' → ' + cityShort(it.to)) + '</span>' +
-              '<small>' + esc(range(it) + ' · ' + formatGap(it.ms) + ' · avg ' + speed(it.avgKmh) + (it.topKmh ? ' · top ' + speed(it.topKmh) : '')) + '</small>' +
-              (it.est ? '<small class="tl-est">Part of this route was filled in along the roads while the app was closed.</small>' : '') +
+              '<small>' + esc(range(it) + ' · ' + formatGap(it.ms)) + '</small>' +
               badges(it.plates) + '</div></div>';
           }
           if (it.type === 'stop') {
@@ -5731,9 +5709,7 @@
         return '<div class="page-pad">' +
           '<div class="tiles tl-summary">' +
             tile('Driving Time', a.drivingMs ? formatGap(a.drivingMs) : '—') +
-            tile('Distance', dist(tl.days.reduce((x, d) => x + d.km, 0))) +
-            tile('Average Speed', speed(a.avgKmh)) +
-            tile('Top Speed', speed(a.topKmh)) +
+            tile('Distance', dist(computeRecap(game, Date.now()).distanceKm)) +
           '</div>' +
           tl.days.map((d) => {
             const n = Math.round((startOfDay(d.ts) - startOfDay(start)) / 864e5) + 1;
@@ -5741,7 +5717,6 @@
               '<span class="gh-right">' + esc((d.km >= 0.5 ? dist(d.km) + ' · ' : '') + d.plates + (d.plates === 1 ? ' plate' : ' plates')) + '</span></h3>' +
               '<div class="cell-group timeline">' + d.items.map(row).join('') + '</div>';
           }).join('') +
-          '<p class="group-footer">The route is recorded while the app is open on screen. Stops are times you stayed in one place for 12 minutes or more.</p>' +
           '</div>';
       },
       actions: { detail: (el) => Sheet.push(detailPage(gameId, el.dataset.abbr)) },
@@ -5765,25 +5740,16 @@
         const r = computeRecap(game, now);
         const c = 2 * Math.PI * 52;
         const tiles = [];
-        tiles.push(tile('Plates Found', r.found + ' of ' + TOTAL, r.percent + '% complete'));
-        tiles.push(tile('Trip Length', r.days ? r.days + (r.days === 1 ? ' day' : ' days') : '—', r.durationMs ? formatDuration(r.durationMs) : ''));
-        if (r.distanceKm > 0.5) tiles.push(tile('Distance', dist(r.distanceKm), 'while the app was open'));
-        if (r.regions.length) {
+        if (r.distanceKm > 0.5) {
           const ca = r.regions.some((x) => !PLATE_BY_ABBR[x] || PLATE_BY_ABBR[x].country === 'Canada');
           const word = ca ? (r.regions.length === 1 ? 'region' : 'regions') : (r.regions.length === 1 ? 'state' : 'states');
-          tiles.push(tile('Driven Through', r.regions.length + ' ' + word, r.regions.join(' · ')));
+          tiles.push(tile('Distance', dist(r.distanceKm), r.regions.length ? 'through ' + r.regions.length + ' ' + word : ''));
         }
         if (r.bestDay && r.found > 1) tiles.push(tile('Best Day', r.bestDay.count + ' plates', new Date(r.bestDay.ts).toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' })));
-        if (r.farthest && r.farthest.homeKm > 0) tiles.push(tile('Farthest From Home', plateName(r.farthest.abbr), dist(r.farthest.homeKm) + ' away'));
+        if (r.farthest && r.farthest.homeKm > 0) tiles.push(tile('Rarest Find', plateName(r.farthest.abbr), dist(r.farthest.homeKm) + ' from home'));
         if (r.fastest) tiles.push(tile('Quickest Pair', formatGap(r.fastest.ms), r.fastest.a + ' → ' + r.fastest.b));
-        if (r.longest && r.longest.ms > 3600000) tiles.push(tile('Longest Dry Spell', formatGap(r.longest.ms), 'before ' + plateName(r.longest.b)));
-        if (r.busiestHour != null && r.found >= 5) tiles.push(tile('Busiest Hour', formatHourRange(r.busiestHour), r.busiestCount + ' plates'));
-        if (r.homeFinds) tiles.push(tile('Spotted at Home', String(r.homeFinds), r.homeFinds === 1 ? 'plate in its own state' : 'plates in their own state'));
-        tiles.push(tile('Canada', r.canada + ' of 2', r.canada === 2 ? 'Bonjour!' : ''));
-        if (r.spotters.length) tiles.push(tile('Top Spotter', r.spotters[0].name, r.spotters[0].count + ' plates'));
-        const ta = analyzeTrip(game);
-        if (ta.topKmh) tiles.push(tile('Top Speed', speed(ta.topKmh), 'avg ' + speed(ta.avgKmh)));
-        if (ta.drivingMs) tiles.push(tile('Time Driving', formatGap(ta.drivingMs), ta.stops.length + (ta.stops.length === 1 ? ' stop' : ' stops')));
+        if (r.trip.topKmh) tiles.push(tile('Top Speed', speed(r.trip.topKmh)));
+        if (r.trip.drivingMs) tiles.push(tile('Time Driving', formatGap(r.trip.drivingMs)));
 
         const missing = SORTED_PLATES.filter((p) => !game.found[p.abbr]);
         const status = game.endedAt ? 'Finished ' + formatFoundTime(game.endedAt, now) : r.complete ? 'All 53 found!' : 'In progress';
@@ -5808,7 +5774,6 @@
             missing.map((p) => '<span class="plate-badge muted" title="' + esc(p.name) + '">' + p.abbr + '</span>').join('') + '</div></div>' : '') +
           '<div class="btn-stack">' +
             '<button type="button" class="btn primary" data-action="shareImage">' + ICON.share + 'Share Recap Picture</button>' +
-            '<button type="button" class="btn secondary" data-action="openMap">' + ICON.map + 'Open Trip Map</button>' +
             '<button type="button" class="btn secondary" data-action="timeline">' + ICON.car + 'Day-by-Day Timeline</button>' +
           '</div>' +
           '</div>';
@@ -6112,26 +6077,24 @@
           '<div class="trip-art">' + miniMapHTML(g, r, {}) +
             '<span class="trip-live' + (g.endedAt ? ' done' : '') + '"><i></i>' + (g.endedAt ? 'Finished' : 'Current trip') + '</span></div>' +
           '<div class="trip-body">' +
-            '<h2 class="trip-name">' + esc(g.name || 'Untitled Trip') + '</h2>' +
+            '<button type="button" class="trip-name" data-action="name" aria-label="Rename trip">' + esc(g.name || 'Name this trip') + '<span class="trip-edit">' + ICON.pencil + '</span></button>' +
             '<p class="trip-meta">' + esc(meta.join(' · ')) + '</p>' +
             '<div class="bar"><i style="width:' + r.percent + '%"></i></div>' +
             '<div class="trip-acts">' +
               act('recap', 'trophy', 'var(--yellow)', 'Recap') +
               act('timeline', 'car', 'var(--blue)', 'Timeline') +
-              act('stats', 'chart', 'var(--green)', 'Stats') +
               act('shareGame', 'qr', 'var(--pink)', 'Share') +
             '</div>' +
           '</div>' +
         '</div>' +
         group(
-          cell({ action: 'name', icon: 'pencil', color: 'var(--orange)', label: 'Trip Name', value: g.name || 'None', chevron: true }) +
           (g.sync
             ? cell({ action: 'live', icon: 'live', color: 'var(--green)', label: 'Live Trip', value: Live.shortStatus(), chevron: true, cls: 'live-cell live-' + Live.info().status })
             : cell({ action: 'goLive', icon: 'live', color: 'var(--gray)', label: 'Make This Trip Live', value: 'Off', chevron: true })) +
           (g.endedAt
             ? cell({ action: 'resume', icon: 'restore', color: 'var(--indigo)', label: 'Resume Trip' })
             : cell({ action: 'finish', icon: 'flag', color: 'var(--indigo)', label: 'Finish Trip' })),
-          null, 'Finish Trip ends this game and shows your recap. You can resume it later.') +
+          null) +
         '<h3 class="group-header">Past Trips</h3>' +
         (past || '<p class="tab-note">Trips you finish or set aside will show up here.</p>') +
         '<button type="button" class="new-trip" data-action="newGame">' + ICON.plus + 'Start a New Trip</button>';
@@ -6142,7 +6105,6 @@
       live: () => Sheet.push(livePage),
       goLive: () => Sheet.push(livePage),
       timeline: () => Sheet.push(timelinePage(state.game.id)),
-      stats: () => Sheet.push(statsPage),
       shareGame: () => Sheet.push(sharePage),
       name: () => renameFlow(state.game.id),
       finish: () => {

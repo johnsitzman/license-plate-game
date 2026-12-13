@@ -1942,3 +1942,30 @@ html.tab-map .toasts { bottom: calc(var(--dock-h) + var(--sum-h, 0px) + 10px); }
 .live-pill i { width: 9px; height: 9px; border-radius: 50%; background: var(--label-3); }
 .live-live .live-pill i { background: var(--sticker); }
 .live-offline .live-pill i, .live-limited .live-pill i { background: var(--orange); }
+
+/* ---------- 1.7.1: plate detail declutter ---------- */
+.mini-state { fill: var(--label-2); opacity: .55; font-weight: 700; letter-spacing: .08em; text-anchor: middle; dominant-baseline: middle; pointer-events: none; }
+.mini-town { fill: var(--label); font-weight: 700; paint-order: stroke; stroke: var(--bg); stroke-linejoin: round; pointer-events: none; }
+.detail-hero + .mini-map .mini-pin:not(.hl) { opacity: .45; }
+.detail-hero + .mini-map .mini-pin.hl { fill: var(--sticker, #1fb36f); }
+.find-badges { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; margin-top: 12px; }
+.find-badge { font-size: 13px; font-weight: 700; padding: 5px 11px; border-radius: 999px; background: var(--fill); color: var(--label); box-shadow: 0 0 0 1.5px var(--line); }
+.find-badge.r1 { color: var(--label-2); }
+.find-badge.r2 { color: var(--accent); }
+.find-badge.r3 { background: #fff1d6; color: #9a5b00; box-shadow: 0 0 0 1.5px #f0b44c; }
+.find-badge.r4 { background: #ffe066; color: #5c3d00; box-shadow: 0 0 0 1.5px #d9a400, 0 3px 0 #d9a400; }
+.find-badge.first { background: #e2f7ee; color: #13804f; box-shadow: 0 0 0 1.5px #1fb36f; }
+.find-badge.quick { background: #ffe4e8; color: #c22a41; box-shadow: 0 0 0 1.5px #f2455a; }
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .find-badge.r3 { background: #3d2c10; color: #ffcf7a; }
+  :root:not([data-theme="light"]) .find-badge.first { background: #0f3a2a; color: #6ee0a8; }
+  :root:not([data-theme="light"]) .find-badge.quick { background: #3d1520; color: #ff8a9a; }
+}
+:root[data-theme="dark"] .find-badge.r3 { background: #3d2c10; color: #ffcf7a; }
+:root[data-theme="dark"] .find-badge.first { background: #0f3a2a; color: #6ee0a8; }
+:root[data-theme="dark"] .find-badge.quick { background: #3d1520; color: #ff8a9a; }
+.group-footer.small { font-size: 12px; }
+button.trip-name { display: flex; align-items: center; gap: 8px; width: 100%; padding: 0; border: 0; background: none; color: var(--label); text-align: left; font-family: inherit; cursor: pointer; }
+.trip-edit { flex-shrink: 0; width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; background: var(--fill); color: var(--accent); }
+.trip-edit svg { width: 15px; height: 15px; }
+.map-chip[hidden] { display: none !important; }
