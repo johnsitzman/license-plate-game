@@ -6,8 +6,8 @@
   <title>The License Plate Game</title>
   <meta name="description" content="A license plate spotting game for road trips. Works offline.">
   <meta name="color-scheme" content="light dark">
-  <meta name="theme-color" content="#f2f2f7" media="(prefers-color-scheme: light)">
-  <meta name="theme-color" content="#000000" media="(prefers-color-scheme: dark)">
+  <meta name="theme-color" content="#f3f2f8" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0c0b14" media="(prefers-color-scheme: dark)">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="Plate Game">
@@ -22,88 +22,118 @@
 </head>
 <body>
   <div id="app">
-    <header class="navbar" id="navbar">
-      <div class="nav-side">
-        <button type="button" class="icon-btn" id="scanBtn" aria-label="Scan a shared game code">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8.5V6a2 2 0 012-2h2.5M15.5 4H18a2 2 0 012 2v2.5M20 15.5V18a2 2 0 01-2 2h-2.5M8.5 20H6a2 2 0 01-2-2v-2.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><path d="M8 8h3v3H8zM13 13h3v3h-3zM13 8h3v3h-3zM8 13h3v3H8z" fill="currentColor"/></svg>
-        </button>
-      </div>
-      <div class="nav-center" aria-hidden="true">
+    <header class="navbar" id="navbar" aria-hidden="true">
+      <div class="nav-center">
         <div class="nav-title" id="navTitle">The License Plate Game</div>
         <div class="nav-sub" id="navSub">0 of 53</div>
       </div>
-      <div class="nav-side right">
-        <button type="button" class="icon-btn" id="mapBtn" aria-label="Trip map">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 6.5l5.5-2 6 2 5.5-2v13l-5.5 2-6-2-5.5 2z" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/><path d="M9 4.5v13M15 6.5v13" stroke="currentColor" stroke-width="2"/></svg>
-        </button>
-        <button type="button" class="icon-btn" id="menuBtn" aria-label="Menu" aria-haspopup="dialog">
-          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
-        </button>
-      </div>
     </header>
 
-    <main>
+    <main class="view" id="platesView">
       <section class="hero" id="hero">
-        <div class="hero-text">
-          <p class="eyebrow" id="heroEyebrow" hidden>The License Plate Game</p>
-          <h1 class="large-title" id="largeTitle">The License Plate Game</h1>
-        </div>
-        <div class="progress" id="progress" role="progressbar" aria-label="Plates found" aria-valuemin="0" aria-valuemax="53" aria-valuenow="0">
-          <svg class="ring" viewBox="0 0 44 44" aria-hidden="true">
-            <circle class="ring-track" cx="22" cy="22" r="18"/>
-            <circle class="ring-fill" id="progressRing" cx="22" cy="22" r="18"/>
-          </svg>
-          <div class="progress-text">
-            <span class="progress-main"><strong id="progressCount">0</strong> of 53</span>
-            <span class="progress-pct" id="progressPct">0%</span>
+        <div class="hero-head">
+          <div class="hero-text">
+            <p class="eyebrow" id="heroEyebrow"><span class="live-dot" aria-hidden="true"></span><span id="eyebrowText"></span></p>
+            <h1 class="large-title" id="largeTitle">The License Plate Game</h1>
           </div>
+          <button type="button" class="circle-btn" id="scanBtn" aria-label="Scan a shared game code">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8.5V6a2 2 0 012-2h2.5M15.5 4H18a2 2 0 012 2v2.5M20 15.5V18a2 2 0 01-2 2h-2.5M8.5 20H6a2 2 0 01-2-2v-2.5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/><path d="M8 8h3v3H8zM13 13h3v3h-3zM13 8h3v3h-3zM8 13h3v3H8z" fill="currentColor"/></svg>
+          </button>
+        </div>
+        <div class="progress-card" id="progress" role="progressbar" aria-label="Plates found" aria-valuemin="0" aria-valuemax="53" aria-valuenow="0">
+          <svg class="pc-spark s1" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l2.2 7.8L22 12l-7.8 2.2L12 22l-2.2-7.8L2 12l7.8-2.2z" fill="currentColor"/></svg>
+          <svg class="pc-spark s2" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2l2.2 7.8L22 12l-7.8 2.2L12 22l-2.2-7.8L2 12l7.8-2.2z" fill="currentColor"/></svg>
+          <div class="pc-row">
+            <div class="pc-ring">
+              <svg class="ring" viewBox="0 0 104 104" aria-hidden="true">
+                <circle class="ring-track" cx="52" cy="52" r="44"/>
+                <circle class="ring-fill" id="progressRing" cx="52" cy="52" r="44"/>
+              </svg>
+              <div class="pc-num"><strong id="progressCount">0</strong><small>of 53</small></div>
+            </div>
+            <div class="pc-text">
+              <div class="pc-big" id="pcBig"></div>
+              <div class="pc-sub" id="progressPct"></div>
+            </div>
+          </div>
+          <div class="pc-chips" id="pcChips"></div>
         </div>
       </section>
-
-      <div class="search-wrap" id="searchWrap">
-        <form id="quickAdd" class="quick-add" autocomplete="off" role="search" action="#">
-          <div class="search-field">
-            <svg class="search-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="currentColor" stroke-width="2.2"/><path d="M15.5 15.5L20 20" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>
-            <input id="quickInput" type="text" inputmode="text" placeholder="Type a state you spotted"
-                   autocomplete="off" autocorrect="off" autocapitalize="words" spellcheck="false" enterkeyhint="done"
-                   aria-label="Type a state or province to mark it found" role="combobox"
-                   aria-autocomplete="list" aria-controls="suggestions" aria-expanded="false">
-            <button type="button" class="clear-btn" id="clearBtn" aria-label="Clear" hidden>
-              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="currentColor"/><path d="M9 9l6 6M15 9l-6 6" stroke="var(--clear-x)" stroke-width="2" stroke-linecap="round"/></svg>
-            </button>
-          </div>
-          <ul class="suggestions" id="suggestions" role="listbox" aria-label="Suggestions" hidden></ul>
-        </form>
-      </div>
 
       <div class="trip-banner flip" id="tripBanner" hidden>
         <p id="tripBannerText"></p>
         <div class="trip-banner-actions">
           <button type="button" class="pill primary" data-banner="recap">View Recap</button>
           <button type="button" class="pill" data-banner="resume">Resume</button>
-          <button type="button" class="pill" data-banner="new">New Game</button>
+          <button type="button" class="pill" data-banner="new">New Trip</button>
         </div>
       </div>
 
-      <section class="list-section" id="lookingSection" aria-labelledby="lookingHeader">
-        <h2 class="section-header flip" id="lookingHeader"><span>Still Looking</span><span class="count" id="lookingCount"></span></h2>
-        <ul class="group" id="lookingList"></ul>
+      <div class="seg-wrap flip" id="segWrap">
+        <div class="seg" id="viewSeg" role="tablist" aria-label="Which plates to show">
+          <button type="button" role="tab" data-view="todo" id="segTodo">To Find<em id="lookingCount"></em></button>
+          <button type="button" role="tab" data-view="found" id="segFound">Found<em id="foundCount"></em></button>
+          <button type="button" role="tab" data-view="all" id="segAll">All<em>53</em></button>
+        </div>
+      </div>
+      <p class="filter-note flip" id="filterNote" hidden></p>
+
+      <section class="grid-section" id="lookingSection" aria-label="Plates">
+        <ul class="tile-grid" id="lookingList"></ul>
         <p class="empty-note" id="lookingEmpty" hidden></p>
       </section>
-
-      <section class="list-section" id="foundSection">
-        <h2 class="section-header-wrap flip">
-          <button type="button" class="section-header toggle" id="foundToggle" aria-expanded="true" aria-controls="foundList">
-            <span>Found</span><span class="count" id="foundCount"></span>
-            <svg class="chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
-          </button>
-        </h2>
-        <ul class="group found-group" id="foundList"></ul>
+      <section class="grid-section" id="foundSection" aria-label="Found plates">
+        <ul class="tile-grid" id="foundList"></ul>
         <p class="empty-note" id="foundEmpty" hidden></p>
       </section>
-
-      <p class="footer-note flip">Progress saves automatically on this device.</p>
+      <p class="footer-note flip" id="footerNote">Tap a plate to mark it found. Touch and hold a found plate for its details.</p>
     </main>
+
+    <main class="view tab-view" id="tripsView" hidden></main>
+    <main class="view tab-view" id="moreView" hidden></main>
+  </div>
+
+  <div class="dock" id="dock">
+    <div class="search-wrap" id="searchWrap">
+      <form id="quickAdd" class="quick-add" autocomplete="off" role="search" action="#">
+        <ul class="suggestions" id="suggestions" role="listbox" aria-label="Suggestions" hidden></ul>
+        <div class="search-field">
+          <svg class="search-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="currentColor" stroke-width="2.4"/><path d="M15.5 15.5L20 20" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>
+          <input id="quickInput" type="text" inputmode="text" placeholder="Spotted a plate? Type it here"
+                 autocomplete="off" autocorrect="off" autocapitalize="words" spellcheck="false" enterkeyhint="done"
+                 aria-label="Type a state or province to mark it found" role="combobox"
+                 aria-autocomplete="list" aria-controls="suggestions" aria-expanded="false">
+          <button type="button" class="clear-btn" id="clearBtn" aria-label="Clear" hidden>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="currentColor"/><path d="M9 9l6 6M15 9l-6 6" stroke="var(--clear-x)" stroke-width="2" stroke-linecap="round"/></svg>
+          </button>
+          <button type="submit" class="go-btn" id="goBtn" aria-label="Mark as found">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.8" stroke-linecap="round"/></svg>
+          </button>
+        </div>
+      </form>
+    </div>
+    <nav class="tabbar" id="tabbar" aria-label="Sections">
+      <button type="button" class="tab on" id="tabPlates" data-tab="plates" aria-current="page">
+        <svg class="i-off" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="3" fill="none" stroke="currentColor" stroke-width="2"/><path d="M7 10.5h4M7 13.5h7" stroke="currentColor" stroke-width="2" stroke-linecap="round"/><circle cx="17" cy="12" r="1.3" fill="currentColor"/></svg>
+        <svg class="i-on" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="18" height="12" rx="3" fill="currentColor"/><path d="M7 10.5h4M7 13.5h7" stroke="var(--tab-cut)" stroke-width="2" stroke-linecap="round"/><circle cx="17" cy="12" r="1.3" fill="var(--tab-cut)"/></svg>
+        <span>Plates</span>
+      </button>
+      <button type="button" class="tab" id="mapBtn" data-tab="map">
+        <svg class="i-off" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4.5L3.5 6.5v13L9 17.5l6 2 5.5-2v-13L15 6.5z M9 4.5v13M15 6.5v13" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/></svg>
+        <svg class="i-on" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 4.5L3.5 6.5v13L9 17.5l6 2 5.5-2v-13L15 6.5z" fill="currentColor"/><path d="M9 4.5v13M15 6.5v13" stroke="var(--tab-cut)" stroke-width="1.6"/></svg>
+        <span>Map</span>
+      </button>
+      <button type="button" class="tab" id="tabTrips" data-tab="trips">
+        <svg class="i-off" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 17V11.5l1.7-4.3A2 2 0 018.6 6h6.8a2 2 0 011.9 1.2L19 11.5V17M5 17h14M5 17v2.2M19 17v2.2M5 11.5h14" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/><circle cx="8.3" cy="14.2" r="1.2" fill="currentColor"/><circle cx="15.7" cy="14.2" r="1.2" fill="currentColor"/></svg>
+        <svg class="i-on" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 17V11.5l1.7-4.3A2 2 0 018.6 6h6.8a2 2 0 011.9 1.2L19 11.5V17z" fill="currentColor"/><path d="M5 17v2.2M19 17v2.2" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/><circle cx="8.3" cy="14" r="1.3" fill="var(--tab-cut)"/><circle cx="15.7" cy="14" r="1.3" fill="var(--tab-cut)"/></svg>
+        <span>Trips</span>
+      </button>
+      <button type="button" class="tab" id="menuBtn" data-tab="more">
+        <svg class="i-off" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="8" cy="12" r="1.4" fill="currentColor"/><circle cx="12" cy="12" r="1.4" fill="currentColor"/><circle cx="16" cy="12" r="1.4" fill="currentColor"/></svg>
+        <svg class="i-on" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5" fill="currentColor"/><circle cx="8" cy="12" r="1.5" fill="var(--tab-cut)"/><circle cx="12" cy="12" r="1.5" fill="var(--tab-cut)"/><circle cx="16" cy="12" r="1.5" fill="var(--tab-cut)"/></svg>
+        <span>More</span>
+      </button>
+    </nav>
   </div>
 
   <div class="toasts" id="toasts" aria-live="polite"></div>
@@ -171,6 +201,7 @@
       </button>
     </div>
     <div class="map-card" id="mapCard" hidden></div>
+    <div class="map-summary" id="mapSummary" hidden></div>
   </div>
 
   <div class="scanner" id="scanner" role="dialog" aria-modal="true" aria-labelledby="scanTitle" hidden>

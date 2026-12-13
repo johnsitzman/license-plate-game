@@ -15,7 +15,7 @@
    * 1. CORE
    * ===================================================================== */
 
-  const APP_VERSION = '1.4.2';
+  const APP_VERSION = '1.5.0';
   const SCHEMA_VERSION = 2;
   const STORAGE_KEY = 'plateSpotter.state';
   const MILESTONES = [10, 25, 50];
@@ -138,6 +138,20 @@
   PLATES.forEach((p) => { PLATE_BY_ABBR[p.abbr] = p; });
   const byName = (a, b) => PLATE_BY_ABBR[a].name.localeCompare(PLATE_BY_ABBR[b].name);
   const SORTED_PLATES = PLATES.slice().sort((a, b) => a.name.localeCompare(b.name));
+
+  // US Census regions (plus Canada) give each plate its color.
+  const REGION_OF = Object.create(null);
+  Object.entries({
+    west: 'AK AZ CA CO HI ID MT NV NM OR UT WA WY',
+    midwest: 'IL IN IA KS MI MN MO NE ND OH SD WI',
+    south: 'AL AR DE DC FL GA KY LA MD MS NC OK SC TN TX VA WV',
+    northeast: 'CT ME MA NH NJ NY PA RI VT',
+    canada: 'ON QC',
+  }).forEach(([r, list]) => list.split(' ').forEach((a) => { REGION_OF[a] = r; }));
+  const REGION_LABEL = { west: 'West', midwest: 'Midwest', south: 'South', northeast: 'Northeast', canada: 'Canada' };
+  const regionOf = (abbr) => REGION_OF[abbr] || 'south';
+  /** A colored mini plate. */
+  const badge = (abbr, cls, extra) => '<span class="plate-badge' + (cls ? ' ' + cls : '') + '" data-region="' + regionOf(abbr) + '"' + (extra || '') + '>' + abbr + '</span>';
 
   // Exact lookup table: compact form → set of abbreviations.
   const EXACT = new Map();
@@ -319,7 +333,7 @@
       game: emptyGame(),
       games: [],
       settings: { appearance: 'system', foundSort: 'alpha', location: true, track: true, units: 'mi', roadFill: true, keepAwake: false },
-      ui: { foundCollapsed: false, locAsked: false, locGranted: false, awakeTold: false },
+      ui: { foundCollapsed: false, locAsked: false, locGranted: false, awakeTold: false, view: 'todo' },
       restore: null,
     };
   }
@@ -420,6 +434,7 @@
     d.ui.locAsked = !!ui.locAsked;
     d.ui.locGranted = !!ui.locGranted;
     d.ui.awakeTold = !!ui.awakeTold;
+    if (['todo', 'found', 'all'].includes(ui.view)) d.ui.view = ui.view;
     if (s.restore && typeof s.restore === 'object' && s.restore.game) {
       d.restore = { game: sanitizeGame(s.restore.game), savedAt: isTs(s.restore.savedAt) ? s.restore.savedAt : Date.now() };
     }
@@ -2203,6 +2218,7 @@
     }
     render(opts || {});
     Sheet.refresh();
+    try { Tabs.refresh(); } catch (e) { /* set up later in the file */ }
     try { Awake.sync(); } catch (e) { /* set up later in the file */ }
   }
 
@@ -2225,7 +2241,7 @@
     const el = document.createElement('div');
     el.className = 'toast';
     el.setAttribute('role', 'status');
-    el.innerHTML = (opts.icon ? '<span class="toast-icon ' + opts.icon + '">' + ICON[opts.icon] + '</span>' : '') +
+    el.innerHTML = (opts.badge ? badge(opts.badge) : opts.icon ? '<span class="toast-icon ' + opts.icon + '">' + ICON[opts.icon] + '</span>' : '') +
       '<span class="toast-text"></span>' +
       (opts.action ? '<button type="button" class="toast-action"></button>' : '');
     el.querySelector('.toast-text').textContent = opts.text;
@@ -2370,6 +2386,7 @@
     }
     function open(page) {
       clearTimeout(closeTimer);
+      layer.classList.toggle('over-map', docEl.classList.contains('map-open'));
       pagesEl.innerHTML = '';
       stack = [makeEntry(page)];
       pagesEl.appendChild(stack[0].el);
@@ -2391,7 +2408,8 @@
         layer.hidden = true;
         pagesEl.innerHTML = '';
         stack = [];
-        if (lastFocus && lastFocus.focus && lastFocus.id === 'menuBtn') lastFocus.focus({ preventScroll: true });
+        layer.classList.remove('over-map');
+        if (lastFocus && lastFocus.focus && lastFocus.isConnected && lastFocus.closest('.tab-view, .tabbar')) lastFocus.focus({ preventScroll: true });
       }, reduceMotion() ? 0 : 320);
     }
     function slide(el, from, to) {
@@ -2399,6 +2417,7 @@
       return el.animate([{ transform: from }, { transform: to }], { duration: 320, easing: EASE }).finished.catch(() => {});
     }
     function push(page) {
+      if (layer.hidden || !stack.length) { open(page); return; }
       const prev = stack[stack.length - 1];
       const entry = makeEntry(page);
       stack.push(entry);
@@ -2472,11 +2491,12 @@
     return { open, close, push, pop, refresh, isOpen: () => !layer.hidden };
   })();
 
-  /* ---------- Main list rendering ---------- */
+  /* ---------- Plate grid ---------- */
 
   const lookingList = $('lookingList');
   const foundList = $('foundList');
   const rowEls = new Map();
+  const dayEls = new Map();
 
   function rowFor(p) {
     let li = rowEls.get(p.abbr);
@@ -2484,15 +2504,13 @@
       li = document.createElement('li');
       li.className = 'row-item';
       li.dataset.abbr = p.abbr;
+      li.dataset.region = regionOf(p.abbr);
       li.innerHTML =
         '<button type="button" class="row">' +
-          '<span class="plate-badge">' + p.abbr + '</span>' +
-          '<span class="row-main">' +
-            '<span class="row-title"><span class="row-name">' + esc(p.name) + '</span>' +
-              (p.country === 'Canada' ? '<span class="tag">Canada</span>' : '') + '</span>' +
-            '<span class="row-sub"></span>' +
-          '</span>' +
+          '<span class="tile-abbr">' + p.abbr + '</span>' +
+          (p.country === 'Canada' ? '<span class="tag">Canada</span>' : '') +
           '<span class="check" aria-hidden="true">' + ICON.check + '</span>' +
+          '<span class="tile-foot"><span class="row-sub"></span><span class="row-name">' + esc(p.name) + '</span></span>' +
         '</button>' +
         '<button type="button" class="row-info" aria-label="Details for ' + esc(p.name) + '">' + ICON.info + '</button>';
       rowEls.set(p.abbr, li);
@@ -2506,18 +2524,40 @@
     const btn = li.firstElementChild;
     btn.setAttribute('aria-pressed', String(found));
     const loc = found && state.game.locs[p.abbr];
-    const when = found ? formatFoundTime(ts, now) + (loc ? ' · ' + placeLabel(loc, true) : '') : '';
-    btn.setAttribute('aria-label', p.name + ', ' + p.abbr + (found ? ', found ' + when + '. Tap to move back to Still Looking.' : ', not found yet. Tap to mark found.'));
+    const when = found ? formatFoundTime(ts, now) : '';
+    const yday = found && sameDay(ts, now - 864e5);
+    btn.setAttribute('aria-label', p.name + ', ' + p.abbr + (found ? ', found ' + when + (loc ? ' · ' + placeLabel(loc, true) : '') + '. Tap to move it back to To Find.' : ', not found yet. Tap to mark found.'));
     const sub = li.querySelector('.row-sub');
-    if (sub.textContent !== when) sub.textContent = when;
+    // The day is already in the section heading when grouped by day, so show just the time there.
+    const short = !found ? '' : state.settings.foundSort === 'recent' || sameDay(ts, now) ? formatTime(ts) : yday ? 'Yesterday' : when;
+    if (sub.textContent !== short) sub.textContent = short;
     sub.hidden = !found;
     li.querySelector('.row-info').hidden = !found;
   }
 
+  function dayHeader(key, label, count) {
+    let li = dayEls.get(key);
+    if (!li) {
+      li = document.createElement('li');
+      li.className = 'grid-day flip';
+      li.setAttribute('role', 'presentation');
+      li.dataset.day = key;
+      dayEls.set(key, li);
+    }
+    li.innerHTML = esc(label) + '<span>' + count + '</span>';
+    return li;
+  }
+  function dayLabel(ts, now) {
+    if (sameDay(ts, now)) return 'Today';
+    if (sameDay(ts, now - 864e5)) return 'Yesterday';
+    const d = new Date(ts);
+    return d.toLocaleDateString(undefined, { weekday: 'long', month: 'short', day: 'numeric' });
+  }
+
   function measure() {
     const m = new Map();
-    rowEls.forEach((li) => { if (li.isConnected && li.offsetParent) m.set(li, li.getBoundingClientRect().top); });
-    document.querySelectorAll('.flip').forEach((el) => { if (el.offsetParent) m.set(el, el.getBoundingClientRect().top); });
+    rowEls.forEach((li) => { if (li.isConnected && li.offsetParent) m.set(li, li.getBoundingClientRect()); });
+    document.querySelectorAll('.flip').forEach((el) => { if (el.offsetParent) m.set(el, el.getBoundingClientRect()); });
     return m;
   }
 
@@ -2526,25 +2566,45 @@
     const els = new Set([...rowEls.values()].filter((li) => li.isConnected && li.offsetParent));
     document.querySelectorAll('.flip').forEach((el) => { if (el.offsetParent) els.add(el); });
     els.forEach((el) => {
-      const top = el.getBoundingClientRect().top;
+      const r = el.getBoundingClientRect();
       const isMoved = el.dataset && el.dataset.abbr === movedAbbr;
       if (!first.has(el)) {
-        el.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 220, easing: 'ease-out' });
+        el.animate([{ opacity: 0, transform: 'scale(0.85)' }, { opacity: 1, transform: 'none' }], { duration: 300, easing: EASE });
         return;
       }
-      const dy = first.get(el) - top;
-      if (Math.abs(dy) < 0.5 && !isMoved) return;
-      if (isMoved) {
-        el.classList.add('flying');
-        el.animate(
-          [{ transform: 'translateY(' + dy + 'px) scale(1.02)' }, { transform: 'translateY(0) scale(1)' }],
-          { duration: 380, easing: EASE }
-        ).finished.then(() => el.classList.remove('flying'), () => el.classList.remove('flying'));
-      } else {
-        el.animate([{ transform: 'translateY(' + dy + 'px)' }, { transform: 'translateY(0)' }], { duration: 280, easing: EASE });
+      const f = first.get(el);
+      const dx = f.left - r.left, dy = f.top - r.top;
+      if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) {
+        if (isMoved && el.classList.contains('found')) {
+          el.classList.add('just-found');
+          setTimeout(() => el.classList.remove('just-found'), 600);
+          el.firstElementChild.animate([{ transform: 'scale(1)' }, { transform: 'scale(1.06)' }, { transform: 'scale(1)' }], { duration: 380, easing: EASE });
+        }
+        return;
       }
+      if (isMoved) el.classList.add('flying');
+      el.animate([{ transform: 'translate(' + dx + 'px,' + dy + 'px)' }, { transform: 'none' }], { duration: isMoved ? 420 : 320, easing: EASE })
+        .finished.then(() => el.classList.remove('flying'), () => el.classList.remove('flying'));
     });
   }
+
+  /** A copy of a tile that pops and fades where the tile was, for tiles that leave the current view. */
+  function ghostTile(li, found) {
+    if (!li || !li.offsetParent || reduceMotion()) return;
+    const r = li.getBoundingClientRect();
+    const g = li.cloneNode(true);
+    g.classList.add('tile-ghost');
+    g.classList.toggle('found', found);
+    g.style.left = r.left + 'px'; g.style.top = r.top + 'px'; g.style.width = r.width + 'px'; g.style.height = r.height + 'px';
+    document.body.appendChild(g);
+    g.animate([
+      { transform: 'scale(1)', opacity: 1 },
+      { transform: 'scale(1.08)', opacity: 1, offset: 0.35 },
+      { transform: 'scale(0.6) translateY(30px)', opacity: 0 },
+    ], { duration: 520, easing: EASE }).finished.then(() => g.remove(), () => g.remove());
+  }
+
+  const view = () => state.ui.view || 'todo';
 
   function render(opts) {
     opts = opts || {};
@@ -2553,43 +2613,70 @@
     const found = state.game.found;
     const filter = query ? new Set(searchPlates(query).map((r) => r.abbr)) : null;
     const filtering = !!filter;
+    const v = view();
 
-    const looking = [], foundRows = [];
+    const looking = [], foundRows = [], all = [];
     for (const p of SORTED_PLATES) {
       const li = rowFor(p);
       updateRow(li, p, found[p.abbr], now);
       if (filter && !filter.has(p.abbr)) { if (li.isConnected) li.remove(); continue; }
+      all.push(li);
       (found[p.abbr] ? foundRows : looking).push(li);
     }
-    if (state.settings.foundSort === 'recent') {
-      foundRows.sort((a, b) => found[b.dataset.abbr] - found[a.dataset.abbr]);
+    const byDay = state.settings.foundSort === 'recent';
+    if (byDay) foundRows.sort((a, b) => found[b.dataset.abbr] - found[a.dataset.abbr]);
+
+    // One visible grid: "To Find" and "All" use the first list, "Found" the second.
+    let mainItems, foundItems;
+    if (filtering || v === 'all') { mainItems = all; foundItems = []; }
+    else { mainItems = looking; foundItems = foundRows; }
+    if (!filtering && v === 'found' && byDay && foundRows.length) {
+      const out = [];
+      let key = null, header = null, count = 0;
+      foundRows.forEach((li) => {
+        const ts = found[li.dataset.abbr];
+        const k = dayKey(ts);
+        if (k !== key) {
+          if (header) dayHeader(key, header, count);
+          key = k; header = dayLabel(ts, now); count = 0;
+          out.push(dayHeader(k, header, 0));
+        }
+        count++;
+        out.push(li);
+      });
+      dayHeader(key, header, count);
+      foundItems = out;
     }
-    syncList(lookingList, looking);
-    syncList(foundList, foundRows);
+    syncList(lookingList, mainItems);
+    syncList(foundList, foundItems);
+    const showFoundGrid = !filtering && v === 'found';
+    $('lookingSection').hidden = showFoundGrid;
+    $('foundSection').hidden = !showFoundGrid;
 
     const n = foundCount(state.game);
-    const collapsed = state.ui.foundCollapsed && !filtering;
-    foundList.hidden = collapsed || foundRows.length === 0;
-    const toggle = $('foundToggle');
-    toggle.setAttribute('aria-expanded', String(!collapsed));
-    toggle.classList.toggle('collapsed', collapsed);
-    $('lookingCount').textContent = filtering ? looking.length + ' match' + (looking.length === 1 ? '' : 'es') : String(TOTAL - n);
-    $('foundCount').textContent = filtering ? foundRows.length + ' match' + (foundRows.length === 1 ? '' : 'es') : String(n);
+    $('lookingCount').textContent = String(TOTAL - n);
+    $('foundCount').textContent = String(n);
+    $('viewSeg').querySelectorAll('[data-view]').forEach((b) => {
+      const on = b.dataset.view === v;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-selected', String(on));
+    });
+    $('segWrap').hidden = filtering;
+    const note = $('filterNote');
+    note.hidden = !filtering;
+    if (filtering) note.textContent = all.length ? all.length + ' match' + (all.length === 1 ? '' : 'es') + ' for “' + query.trim() + '”' : '';
 
     const lookEmpty = $('lookingEmpty');
+    lookEmpty.hidden = mainItems.length > 0;
+    lookEmpty.textContent = filtering ? 'No plates match “' + query.trim() + '”.' : 'You found every plate. What a trip!';
+    lookingList.hidden = mainItems.length === 0;
     const foundEmpty = $('foundEmpty');
-    if (looking.length === 0) {
-      lookEmpty.hidden = false;
-      lookEmpty.textContent = filtering
-        ? (foundRows.length ? 'No unfound plates match “' + query.trim() + '”.' : 'No plates match “' + query.trim() + '”.')
-        : 'You found every plate. What a trip!';
-    } else lookEmpty.hidden = true;
-    lookingList.hidden = looking.length === 0;
-    foundEmpty.hidden = !(foundRows.length === 0 && !collapsed && !filtering);
-    foundEmpty.textContent = 'Tap a plate above or type its name to mark it found.';
-    $('foundSection').hidden = filtering && foundRows.length === 0 && looking.length > 0;
+    foundEmpty.hidden = foundRows.length > 0;
+    foundEmpty.textContent = 'Plates you find land here. Tap one on To Find, or type its name below.';
+    foundList.hidden = foundRows.length === 0;
+    $('footerNote').hidden = filtering;
 
-    renderHeader(n);
+    renderHeader(n, now);
     renderBanner();
     playFlip(first, opts.moved);
   }
@@ -2604,14 +2691,14 @@
     while (cursor) { const next = cursor.nextElementSibling; cursor.remove(); cursor = next; }
   }
 
-  // Shrink a long large title (down to 26px) so it stays on one line; wrap only if still too long.
+  // Shrink a long large title so it stays on one line; wrap only if still too long.
   function fitTitle() {
     const lt = $('largeTitle');
     lt.style.fontSize = '';
     lt.style.lineHeight = '';
     lt.style.whiteSpace = 'nowrap';
-    let size = 34;
-    while (size > 26 && lt.scrollWidth > lt.clientWidth) {
+    let size = 30;
+    while (size > 22 && lt.scrollWidth > lt.clientWidth) {
       size -= 1;
       lt.style.fontSize = size + 'px';
       lt.style.lineHeight = Math.round(size * 1.2) + 'px';
@@ -2634,33 +2721,93 @@
     if (a.dataset.banner === 'new') newGameFlow();
   });
 
-  function renderHeader(n) {
-    const title = state.game.name || 'The License Plate Game';
+  function ago(ts, now) {
+    const min = Math.round((now - ts) / 60000);
+    if (min < 1) return 'just now';
+    if (min < 60) return min + ' min ago';
+    if (min < 60 * 12) return Math.round(min / 60) + ' hr ago';
+    return formatFoundTime(ts, now);
+  }
+
+  const CHIP = {
+    bolt: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 2L5 13.5h6L10 22l8-11.5h-6z" fill="currentColor"/></svg>',
+    clock: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="2.2"/><path d="M12 7.5V12l3 2" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" fill="none"/></svg>',
+    flag: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 21V4M5 4h12l-2.5 4L17 12H5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+    map: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21s-6.5-6.2-6.5-11a6.5 6.5 0 0113 0c0 4.8-6.5 11-6.5 11z" fill="currentColor"/><circle cx="12" cy="10" r="2.4" fill="var(--hero-a)"/></svg>',
+  };
+  let lastHeroCount = null;
+
+  function renderHeader(n, now) {
+    now = now || Date.now();
+    const g = state.game;
+    const title = g.name || 'The License Plate Game';
     const lt = $('largeTitle');
     if (lt.textContent !== title) {
       lt.textContent = title;
       fitTitle();
     }
     $('navTitle').textContent = title;
-    $('heroEyebrow').hidden = !state.game.name;
-    document.title = state.game.name ? state.game.name + ' · The License Plate Game' : 'The License Plate Game';
+    document.title = g.name ? g.name + ' · The License Plate Game' : 'The License Plate Game';
+
+    // Eyebrow: where the trip stands.
+    const s = computeStats(g, now);
+    const started = s.startedAt;
+    const eb = $('heroEyebrow');
+    const day = started ? Math.round((startOfDay(now) - startOfDay(started)) / 864e5) + 1 : 0;
+    eb.classList.toggle('live', !!started && !g.endedAt);
+    $('eyebrowText').textContent = g.endedAt ? 'Trip finished' : !started ? 'Ready when you are' : 'Day ' + day + ' · On the road';
+
+    // Progress card.
+    const left = TOTAL - n;
+    const pct = Math.round((n / TOTAL) * 100);
     $('progressCount').textContent = String(n);
-    $('progressPct').textContent = Math.round((n / TOTAL) * 100) + '%';
     $('navSub').textContent = n + ' of ' + TOTAL;
+    $('pcBig').textContent = n === TOTAL ? 'All 53 found!' : n === 0 ? 'Let’s find some plates!' : left + (left === 1 ? ' plate' : ' plates') + ' to go!';
+    $('progressPct').textContent = n === TOTAL ? 'Every state, DC, Ontario and Québec. Amazing!'
+      : n === 0 ? 'Tap a plate below, or type its name.'
+        : pct + '% of the way there.' + (n >= 50 ? ' Almost done!' : n >= 25 ? ' Keep your eyes peeled.' : '');
+    const chips = [];
+    if (s.today) chips.push(CHIP.bolt + '<span>' + s.today + ' today</span>');
+    if (s.latest) chips.push(CHIP.clock + '<span>' + esc(PLATE_BY_ABBR[s.latest.abbr].name) + ' · ' + esc(ago(s.latest.ts, now)) + '</span>');
+    const pins = Object.keys(g.locs).length;
+    if (!s.today && pins) chips.push(CHIP.map + '<span>' + pins + ' on the map</span>');
+    const html = chips.map((c) => '<span class="pc-chip">' + c + '</span>').join('');
+    const chipEl = $('pcChips');
+    if (chipEl.innerHTML !== html) chipEl.innerHTML = html;
     const ring = $('progressRing');
-    const c = 2 * Math.PI * 18;
+    const c = 2 * Math.PI * 44;
     ring.style.strokeDasharray = c.toFixed(2);
     ring.style.strokeDashoffset = (c * (1 - n / TOTAL)).toFixed(2);
     const prog = $('progress');
     prog.setAttribute('aria-valuenow', String(n));
     prog.setAttribute('aria-valuetext', n + ' of ' + TOTAL + ' plates found');
     prog.classList.toggle('complete', n === TOTAL);
+    if (lastHeroCount != null && n > lastHeroCount && !reduceMotion()) {
+      const num = $('progressCount');
+      num.classList.remove('pc-pop'); void num.offsetWidth; num.classList.add('pc-pop');
+    }
+    lastHeroCount = n;
   }
+
+  $('viewSeg').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-view]');
+    if (!b || b.dataset.view === view()) return;
+    const order = ['todo', 'found', 'all'];
+    const dir = order.indexOf(b.dataset.view) > order.indexOf(view()) ? 1 : -1;
+    state.ui.view = b.dataset.view;
+    commit();
+    if (!reduceMotion()) {
+      document.querySelectorAll('.grid-section:not([hidden]) .tile-grid').forEach((el) =>
+        el.animate([{ opacity: 0, transform: 'translateX(' + (dir * 24) + 'px)' }, { opacity: 1, transform: 'none' }], { duration: 260, easing: EASE }));
+    }
+  });
 
   /* ---------- Finding / un-finding ---------- */
 
   const snapshot = () => clone({ game: state.game, games: state.games, restore: state.restore });
   const restoreSnap = (s) => { state.game = s.game; state.games = s.games; state.restore = s.restore; };
+  // A tile that leaves the view it's in gets a little "pop" ghost instead of just vanishing.
+  const leavesView = (abbr, nowFound) => !query && ((view() === 'todo' && nowFound) || (view() === 'found' && !nowFound));
 
   function findPlate(abbr) {
     const p = PLATE_BY_ABBR[abbr];
@@ -2669,12 +2816,13 @@
     const prev = foundCount(state.game);
     const now = Date.now();
     const wasEnded = !!state.game.endedAt;
+    if (leavesView(abbr, true)) ghostTile(rowEls.get(abbr), true);
     state = markFound(state, abbr, now, Loc.forFind(abbr, now));
     commit({ animate: true, moved: abbr });
     requestPersist();
     if (wasEnded) toast({ text: 'Trip resumed', duration: 2500 });
     toast({
-      text: 'Found ' + p.name, icon: 'check', duration: 5000,
+      text: 'Found ' + p.name + '!', badge: abbr, duration: 5000,
       action: { label: 'Undo', undo: true, fn: () => { restoreSnap(before); commit({ animate: true, moved: abbr }); } },
     });
     celebrateProgress(prev, foundCount(state.game));
@@ -2684,10 +2832,11 @@
   function unfindPlate(abbr) {
     const p = PLATE_BY_ABBR[abbr];
     const before = snapshot();
+    if (leavesView(abbr, false)) ghostTile(rowEls.get(abbr), false);
     state = markNotFound(state, abbr);
     commit({ animate: true, moved: abbr });
     toast({
-      text: p.name + ' moved back to Still Looking', duration: 5000,
+      text: p.name + ' moved back to To Find', duration: 5000,
       action: { label: 'Undo', undo: true, fn: () => { restoreSnap(before); commit({ animate: true, moved: abbr }); } },
     });
   }
@@ -2708,23 +2857,38 @@
     }
   }
 
+  // Tap toggles a plate; touch and hold a found plate (or tap its ⓘ) for its details.
+  let press = null;
   function onListClick(e) {
     const li = e.target.closest('.row-item');
     if (!li) return;
     const abbr = li.dataset.abbr;
+    if (press && press.fired && press.abbr === abbr) { press = null; return; }
     if (e.target.closest('.row-info')) { hidePanel(); openDetail(state.game.id, abbr); return; }
     if (state.game.found[abbr]) unfindPlate(abbr); else findPlate(abbr);
   }
-  lookingList.addEventListener('click', onListClick);
-  foundList.addEventListener('click', onListClick);
-
-  $('foundToggle').addEventListener('click', () => {
-    if (query) return;
-    state.ui.foundCollapsed = !state.ui.foundCollapsed;
-    commit();
-    if (!state.ui.foundCollapsed && !reduceMotion()) {
-      foundList.animate([{ opacity: 0, transform: 'translateY(-8px)' }, { opacity: 1, transform: 'none' }], { duration: 240, easing: EASE });
-    }
+  function onPressStart(e) {
+    const li = e.target.closest('.row-item');
+    if (!li || e.button > 0) return;
+    const abbr = li.dataset.abbr;
+    press = { abbr, fired: false, x: e.clientX, y: e.clientY, timer: setTimeout(() => {
+      if (!state.game.found[abbr] || !press || press.abbr !== abbr) return;
+      press.fired = true;
+      hidePanel();
+      openDetail(state.game.id, abbr);
+    }, 520) };
+  }
+  function onPressMove(e) {
+    if (press && !press.fired && Math.hypot(e.clientX - press.x, e.clientY - press.y) > 10) { clearTimeout(press.timer); press = null; }
+  }
+  function onPressEnd() { if (press && !press.fired) { clearTimeout(press.timer); press = null; } }
+  [lookingList, foundList].forEach((list) => {
+    list.addEventListener('click', onListClick);
+    list.addEventListener('pointerdown', onPressStart);
+    list.addEventListener('pointermove', onPressMove);
+    list.addEventListener('pointerup', onPressEnd);
+    list.addEventListener('pointercancel', onPressEnd);
+    list.addEventListener('contextmenu', (e) => { if (e.target.closest('.row-item')) e.preventDefault(); });
   });
 
   /* ---------- Quick-add field ---------- */
@@ -2740,9 +2904,9 @@
     const p = PLATE_BY_ABBR[abbr];
     const isFound = !!state.game.found[abbr];
     return '<li role="option" id="sug-' + i + '" class="sug' + (isFound ? ' found' : '') + '" data-abbr="' + abbr + '" aria-selected="false">' +
-      '<span class="plate-badge small">' + abbr + '</span>' +
-      '<span class="sug-name">' + esc(p.name) + (p.country === 'Canada' ? ' <span class="tag">Canada</span>' : '') + '</span>' +
-      (isFound ? '<span class="sug-found">' + ICON.check + 'Found</span>' : '') +
+      badge(abbr) +
+      '<span class="sug-name">' + esc(p.name) + '</span>' +
+      (isFound ? '<span class="sug-found">' + ICON.check + 'Found</span>' : '<span class="sug-region">' + REGION_LABEL[regionOf(abbr)] + '</span>') +
       '</li>';
   }
 
@@ -2775,12 +2939,14 @@
     input.setAttribute('aria-expanded', 'false');
     input.removeAttribute('aria-activedescendant');
   }
+  // The list opens upward from the field, so it must fit between the field and the top of the screen.
   function fitPanel() {
     if (panel.hidden) return;
     const vv = root.visualViewport;
-    const visibleBottom = vv ? vv.offsetTop + vv.height : root.innerHeight;
-    const top = panel.getBoundingClientRect().top;
-    panel.style.maxHeight = Math.max(132, visibleBottom - top - 12) + 'px';
+    const visibleTop = vv ? vv.offsetTop : 0;
+    const safeTop = parseFloat(getComputedStyle(docEl).getPropertyValue('--safe-t')) || 0;
+    const fieldTop = form.querySelector('.search-field').getBoundingClientRect().top;
+    panel.style.maxHeight = Math.max(120, fieldTop - visibleTop - safeTop - 22) + 'px';
   }
 
   function setQuery(v) {
@@ -2798,6 +2964,7 @@
   input.addEventListener('input', () => {
     setQuery(input.value);
     liveSuggest();
+    if (input.value && root.scrollY > $('segWrap').offsetTop) root.scrollTo({ top: 0 });
   });
   input.addEventListener('focus', () => { if (input.value) liveSuggest(); });
   input.addEventListener('blur', () => { setTimeout(() => { if (document.activeElement !== input) hidePanel(); }, 120); });
@@ -2817,7 +2984,7 @@
     e.preventDefault();
     if (activeIndex >= 0 && panelItems[activeIndex]) { addFromQuickAdd(panelItems[activeIndex]); return; }
     const r = resolveInput(input.value);
-    if (r.kind === 'empty') return;
+    if (r.kind === 'empty') { input.focus(); return; }
     if (r.kind === 'match') { addFromQuickAdd(r.abbr); return; }
     if (r.kind === 'ambiguous') {
       const wa = r.abbrs.length === 2 && r.abbrs.includes('WA') && r.abbrs.includes('DC');
@@ -2826,6 +2993,8 @@
     }
     showPanelMessage('No match for “' + input.value.trim() + '”', 'Check the spelling, or try the abbreviation (like TX or ON).');
   });
+  // Tapping + must not blur the input (keeps the keyboard up).
+  $('goBtn').addEventListener('mousedown', (e) => { if (document.activeElement === input) e.preventDefault(); });
 
   // Tapping a suggestion must not blur the input (keeps the keyboard up).
   panel.addEventListener('mousedown', (e) => e.preventDefault());
@@ -2841,7 +3010,7 @@
     if (document.activeElement !== input) input.focus({ preventScroll: true });
     if (state.game.found[abbr]) {
       setQuery('');
-      toast({ text: 'Already found ' + p.name + '!', icon: 'info', duration: 2500 });
+      toast({ text: 'Already found ' + p.name + '!', badge: abbr, duration: 2500 });
       return;
     }
     query = '';
@@ -2859,9 +3028,7 @@
 
   /* ---------- Header: large title that collapses on scroll ---------- */
 
-  const navbar = $('navbar');
   const largeTitle = $('largeTitle');
-  const searchWrap = $('searchWrap');
   let ticking = false;
 
   function onScroll() {
@@ -2870,11 +3037,9 @@
     requestAnimationFrame(() => {
       ticking = false;
       const y = root.scrollY;
-      const navH = navbar.offsetHeight;
+      const safeTop = parseFloat(getComputedStyle(docEl).getPropertyValue('--safe-t')) || 0;
       const titleBottom = $('hero').offsetTop + largeTitle.offsetTop + largeTitle.offsetHeight;
-      docEl.classList.toggle('title-collapsed', y + navH > titleBottom - 6);
-      const stickAt = $('hero').offsetTop + $('hero').offsetHeight - navH;
-      searchWrap.classList.toggle('stuck', y > stickAt + 1);
+      docEl.classList.toggle('title-collapsed', docEl.dataset.tab === 'plates' && y + safeTop + 44 > titleBottom - 6);
       // iOS-style stretch when pulling down past the top.
       largeTitle.style.transform = y < 0 ? 'scale(' + (1 + Math.min(-y, 90) / 600) + ')' : '';
       fitPanel();
@@ -2892,6 +3057,7 @@
     docEl.style.setProperty('--vv-top', vv.offsetTop + 'px');
     docEl.style.setProperty('--vv-h', vv.height + 'px');
     docEl.classList.toggle('keyboard-open', kb > 80);
+    measureDock();
     fitPanel();
   }
   if (root.visualViewport) {
@@ -2910,10 +3076,10 @@
       if (!m.dataset.media) m.dataset.media = m.getAttribute('media') || '';
       if (a === 'system') {
         m.setAttribute('media', m.dataset.media);
-        m.setAttribute('content', m.dataset.media.includes('dark') ? '#000000' : '#f2f2f7');
+        m.setAttribute('content', m.dataset.media.includes('dark') ? '#0c0b14' : '#f3f2f8');
       } else {
         m.removeAttribute('media');
-        m.setAttribute('content', a === 'dark' ? '#000000' : '#f2f2f7');
+        m.setAttribute('content', a === 'dark' ? '#0c0b14' : '#f3f2f8');
       }
     });
   }
@@ -3047,7 +3213,7 @@
     const all = [backup.game].concat(backup.games);
     const r = await showAlert({
       title: 'Restore backup?',
-      message: 'This backup has ' + all.length + ' games. Games already on this phone are combined with their copies; the others are added to My Games. Nothing is deleted.',
+      message: 'This backup has ' + all.length + ' games. Games already on this phone are combined with their copies; the others are added to Trips. Nothing is deleted.',
       buttons: [{ label: 'Cancel', style: 'cancel', value: false }, { label: 'Restore', style: 'preferred', value: true }],
     });
     if (!r.value) return;
@@ -3113,7 +3279,7 @@
       const r = await showAlert({
         title: what,
         message: label + n + ' of ' + TOTAL + ' found.\nYour current game has ' + cur + ' found.' + note +
-          '\n\nMerge combines both lists. New Game keeps yours in My Games.',
+          '\n\nMerge combines both lists. New Game keeps yours in Trips.',
         buttons: [
           { label: 'Merge Both Lists', style: 'default', value: 'merge' },
           { label: 'Play as a New Game', style: 'default', value: 'new' },
@@ -3126,7 +3292,7 @@
       const copied = await copyText(link);
       await showAlert({
         title: copied ? 'Link copied' : 'Copy this link',
-        message: (copied ? '' : link + '\n\n') + 'Now open The License Plate Game from your Home Screen and tap ☰ › Paste Game Link.',
+        message: (copied ? '' : link + '\n\n') + 'Now open The License Plate Game from your Home Screen and tap More › Paste Game Link.',
         buttons: [{ label: 'OK', style: 'cancel' }],
       });
       return;
@@ -3208,62 +3374,41 @@
     '<div class="cell-group">' + inner + '</div>' +
     (footer ? '<p class="group-footer">' + footer + '</p>' : '');
 
-  const menuPage = {
-    title: 'Menu',
+  const moreTab = {
+    title: 'More',
     render() {
       const restore = state.restore
         ? group(cell({ action: 'restore', icon: 'restore', color: 'var(--teal)', label: 'Restore Last Game', value: foundCount(state.restore.game) + ' found' }),
           null, 'Available until you find a new plate.')
         : '';
-      return '<div class="page-pad">' +
+      const ap = { system: 'System', light: 'Light', dark: 'Dark' }[state.settings.appearance];
+      return '<h1 class="page-title">More</h1>' +
+        '<div class="cell-group first">' +
+          cell({ action: 'shareGame', icon: 'qr', color: 'var(--accent)', label: 'Share This Game', value: 'QR code', chevron: true }) +
+          cell({ action: 'scan', icon: 'scan', color: 'var(--blue)', label: 'Scan a Game Code' }) +
+          cell({ action: 'pasteLink', icon: 'link', color: 'var(--teal)', label: 'Paste Game Link' }) +
+          cell({ action: 'shareApp', icon: 'share', color: 'var(--green)', label: 'Invite Someone' }) +
+        '</div>' +
+        '<p class="group-footer">Hand your progress to a passenger with a QR code. Invite Someone sends a link for a fresh game.</p>' +
         group(
-          cell({ action: 'name', icon: 'pencil', color: 'var(--orange)', label: 'Game Name', value: state.game.name || 'None', chevron: true }) +
-          cell({ action: 'games', icon: 'games', color: 'var(--blue)', label: 'My Games', value: String(allGames(state).length), chevron: true }) +
-          cell({ action: 'stats', icon: 'chart', color: 'var(--green)', label: 'Statistics', chevron: true })) +
-        group(
-          cell({ action: 'map', icon: 'map', color: 'var(--teal)', label: 'Trip Map', value: Object.keys(state.game.locs).length + ' pins' }) +
-          cell({ action: 'recap', icon: 'trophy', color: 'var(--orange)', label: 'Trip Recap', chevron: true }) +
-          cell({ action: 'timeline', icon: 'car', color: 'var(--blue)', label: 'Timeline', chevron: true }) +
-          cell({ action: 'offlineMaps', icon: 'download', color: 'var(--teal)', label: 'Offline Maps', chevron: true }) +
           (state.game.endedAt ? '' : toggleCell('keepAwake', 'Keep Screen On', state.settings.keepAwake, false, 'sun', 'var(--orange)')) +
-          (state.game.endedAt
-            ? cell({ action: 'resume', icon: 'restore', color: 'var(--indigo)', label: 'Resume Trip' })
-            : cell({ action: 'finish', icon: 'flag', color: 'var(--indigo)', label: 'Finish Trip' })) +
-          cell({ action: 'newGame', icon: 'plus', color: 'var(--blue)', label: 'New Game' }),
-          'This Trip', 'Finish Trip ends the game and shows your recap. New Game keeps this one in My Games.') +
+          toggleCell('roadFill', 'Fill Gaps Along Roads', state.settings.roadFill, false, 'car', 'var(--blue)') +
+          cell({ action: 'offlineMaps', icon: 'download', color: 'var(--green)', label: 'Offline Maps', chevron: true }),
+          'While Driving', 'Keep Screen On stops your iPhone from locking, so the route keeps recording. Keep it plugged in.') +
         group(
-          cell({ action: 'shareGame', icon: 'qr', color: 'var(--blue)', label: 'Share Game', value: foundCount(state.game) + ' of ' + TOTAL, chevron: true }) +
-          cell({ action: 'shareApp', icon: 'share', color: 'var(--indigo)', label: 'Share App' }),
-          'Share', 'Share Game hands your progress to a passenger. Share App sends a link for a fresh game.') +
-        group(
-          cell({ action: 'scan', icon: 'scan', color: 'var(--teal)', label: 'Scan Game Code' }) +
-          cell({ action: 'pasteLink', icon: 'link', color: 'var(--teal)', label: 'Paste Game Link' }),
-          'Join a Game', 'Get someone’s game into this app. Scanning with the regular Camera app opens Safari instead, which keeps a separate game.') +
-        group(
+          cell({ action: 'settings', icon: 'moon', color: 'var(--r-west)', label: 'Appearance', value: ap, chevron: true }) +
+          cell({ action: 'settings', icon: 'gear', color: 'var(--gray)', label: 'Settings', chevron: true }) +
           cell({ action: 'export', icon: 'export', color: 'var(--gray)', label: 'Export Backup' }) +
           cell({ action: 'import', icon: 'import', color: 'var(--gray)', label: 'Import Backup' }),
-          'Backup') +
-        group(cell({ action: 'settings', icon: 'gear', color: 'var(--gray)', label: 'Settings', chevron: true })) +
+          'App') +
         restore +
         '<div class="danger-zone">' + group(cell({ action: 'reset', label: 'Reset Game', cls: 'destructive centered' })) + '</div>' +
-        '<p class="version">The License Plate Game ' + APP_VERSION + '<br>Contact: <a href="mailto:' + CONTACT_EMAIL + '">' + CONTACT_EMAIL + '</a></p>' +
-        '</div>';
+        '<p class="version">The License Plate Game ' + APP_VERSION + '<br>Contact: <a href="mailto:' + CONTACT_EMAIL + '">' + CONTACT_EMAIL + '</a></p>';
     },
     actions: {
-      name: () => renameFlow(state.game.id),
-      games: () => Sheet.push(gamesPage),
-      map: () => MapView.open(),
-      recap: () => Sheet.push(recapPage(state.game.id)),
-      timeline: () => Sheet.push(timelinePage(state.game.id)),
-      offlineMaps: () => Sheet.push(offlinePage),
       keepAwake: () => toggleKeepAwake(),
-      finish: () => {
-        if (!foundCount(state.game)) { toast({ text: 'Find a plate first!' }); return; }
-        finishFlow();
-      },
-      resume: () => { state = resumeGame(state, state.game.id); commit(); toast({ text: 'Trip resumed', icon: 'check' }); },
-      newGame: newGameFlow,
-      stats: () => Sheet.push(statsPage),
+      roadFill: () => { state.settings.roadFill = !state.settings.roadFill; commit(); if (state.settings.roadFill) GapFill.soon(300); },
+      offlineMaps: () => Sheet.push(offlinePage),
       shareGame: () => Sheet.push(sharePage),
       shareApp: shareApp,
       export: exportBackup,
@@ -3404,8 +3549,8 @@
           '<button type="button" class="btn primary" data-action="share">' + ICON.share + 'Share Link</button>' +
           '<button type="button" class="btn secondary" data-action="copy">' + ICON.link + 'Copy Link</button>' +
         '</div>' +
-        '<p class="group-footer"><strong>Passenger has the app?</strong> They open The License Plate Game from their Home Screen, tap the scan button in the top-left corner, and point it at this code.</p>' +
-        '<p class="group-footer"><strong>Sending a link instead?</strong> They copy the link from Messages, open the app, and tap ☰ › Paste Game Link. Tapping the link itself opens Safari, which keeps a separate game.</p>' +
+        '<p class="group-footer"><strong>Passenger has the app?</strong> They open The License Plate Game from their Home Screen, tap the scan button at the top of the Plates screen, and point it at this code.</p>' +
+        '<p class="group-footer"><strong>Sending a link instead?</strong> They copy the link from Messages, open the app, and tap More › Paste Game Link. Tapping the link itself opens Safari, which keeps a separate game.</p>' +
         '</div>';
     },
     actions: {
@@ -3648,7 +3793,7 @@
     } else {
       state.settings.location = false;
       saveQuiet();
-      toast({ text: 'You can turn it on anytime in ☰ › Settings.', duration: 3500 });
+      toast({ text: 'You can turn it on anytime in More › Settings.', duration: 3500 });
     }
   }
 
@@ -3984,13 +4129,14 @@
       layer.classList.remove('open');
       docEl.classList.remove('map-open');
       setTimeout(() => { layer.hidden = true; card.hidden = true; }, reduceMotion() ? 0 : 280);
+      Tabs.mapClosed();
     }
 
     function cardHTML(f) {
       const p = PLATE_BY_ABBR[f.abbr];
       const n = located.indexOf(f);
       return '<div class="map-card-head">' +
-          '<span class="plate-badge big">' + p.abbr + '</span>' +
+          badge(p.abbr, 'big') +
           '<div class="map-card-title"><strong>' + esc(p.name) + '</strong><span>#' + f.n + ' · ' + esc(formatFoundTime(f.ts, Date.now())) + '</span></div>' +
           '<button type="button" class="map-card-close" data-map="deselect" aria-label="Close">' + ICON.close + '</button>' +
         '</div>' +
@@ -4029,7 +4175,7 @@
       if (a === 'prev' && selected > 0) select(selected - 1, true);
       if (a === 'next' && selected < located.length - 1) select(selected + 1, true);
       if (a === 'more') { expanded = !expanded; select(selected, false); }
-      if (a === 'details') { const f = located[selected]; close(); openDetail(gameId, f.abbr); }
+      if (a === 'details') { const f = located[selected]; if (!Tabs.inMap()) close(); openDetail(gameId, f.abbr); }
     });
 
     // ----- Touch: pan, pinch, tap, double-tap -----
@@ -4121,7 +4267,7 @@
         setView({ k, x: W / 2 - wx * k, y: H / 2 - wy * k }, true);
         return;
       }
-      if (!state.settings.location) { toast({ text: 'Location is off. Turn it on in ☰ › Settings.', duration: 4000 }); return; }
+      if (!state.settings.location) { toast({ text: 'Location is off. Turn it on in More › Settings.', duration: 4000 }); return; }
       state.ui.locAsked = true;
       Loc.start();
       toast({ text: 'Finding your location…', duration: 2500 });
@@ -4234,7 +4380,8 @@
 
     function padding() {
       const top = (parseFloat(getComputedStyle(docEl).getPropertyValue('--safe-t')) || 0) + 110;
-      const bottom = (card.hidden ? 40 : card.offsetHeight + 30) + ($('playBar').hidden ? 0 : $('playBar').offsetHeight + 10);
+      const tab = docEl.classList.contains('tab-map') ? $('dock').offsetHeight + ($('mapSummary').hidden ? 0 : $('mapSummary').offsetHeight + 10) : 0;
+      const bottom = (card.hidden ? 40 : card.offsetHeight + 30) + ($('playBar').hidden ? 0 : $('playBar').offsetHeight + 10) + tab;
       return { top, bottom, left: 40, right: 70 };
     }
 
@@ -4629,6 +4776,7 @@
       docEl.classList.remove('map-open');
       closeLayers();
       setTimeout(() => { layer.hidden = true; layer.classList.remove('gl'); card.hidden = true; }, reduceMotion() ? 0 : 280);
+      Tabs.mapClosed();
     }
     function fail() {
       failed = true;
@@ -4642,7 +4790,7 @@
       const p = PLATE_BY_ABBR[f.abbr];
       const n = located.indexOf(f);
       return '<div class="map-card-head">' +
-          '<span class="plate-badge big">' + p.abbr + '</span>' +
+          badge(p.abbr, 'big') +
           '<div class="map-card-title"><strong>' + esc(p.name) + '</strong><span>#' + f.n + ' · ' + esc(formatFoundTime(f.ts, Date.now())) + '</span></div>' +
           '<button type="button" class="map-card-close" data-map="deselect" aria-label="Close">' + ICON.close + '</button>' +
         '</div>' +
@@ -4683,7 +4831,7 @@
       if (a === 'prev' && selected > 0) select(selected - 1, true);
       if (a === 'next' && selected < located.length - 1) select(selected + 1, true);
       if (a === 'more') { expanded = !expanded; select(selected, false); }
-      if (a === 'details') { const f = located[selected]; close(); openDetail(gameId, f.abbr); }
+      if (a === 'details') { const f = located[selected]; if (!Tabs.inMap()) close(); openDetail(gameId, f.abbr); }
     }, true);
 
     // ----- satellite + 3D buttons -----
@@ -4815,7 +4963,7 @@
     let popTimer = null;
     function popFind(f) {
       const pop = $('playPop');
-      pop.innerHTML = '<span class="plate-badge">' + f.abbr + '</span><span><strong>' + esc(PLATE_BY_ABBR[f.abbr].name) + '</strong><small>#' + f.n + (f.loc ? ' · ' + esc(placeLabel(f.loc, true)) : '') + '</small></span>';
+      pop.innerHTML = badge(f.abbr) + '<span><strong>' + esc(PLATE_BY_ABBR[f.abbr].name) + '</strong><small>#' + f.n + (f.loc ? ' · ' + esc(placeLabel(f.loc, true)) : '') + '</small></span>';
       pop.hidden = false;
       pop.classList.remove('show');
       void pop.offsetWidth;
@@ -4848,7 +4996,7 @@
       e.stopImmediatePropagation();
       const me = Loc.fresh();
       if (me) { updateMe(); map.flyTo({ center: [me.lon, me.lat], zoom: Math.max(map.getZoom(), 14), duration: reduceMotion() ? 0 : 1200 }); return; }
-      if (!state.settings.location) { toast({ text: 'Location is off. Turn it on in ☰ › Settings.', duration: 4000 }); return; }
+      if (!state.settings.location) { toast({ text: 'Location is off. Turn it on in More › Settings.', duration: 4000 }); return; }
       state.ui.locAsked = true;
       Loc.start();
       toast({ text: 'Finding your location…', duration: 2500 });
@@ -4856,7 +5004,7 @@
     }, true);
     let locateWhenReady = false;
     $('mapDone').addEventListener('click', (e) => { if (!isOpen()) return; e.stopImmediatePropagation(); close(); }, true);
-    $('glOffline').addEventListener('click', () => { close(); setTimeout(() => Sheet.open(offlinePage), 300); });
+    $('glOffline').addEventListener('click', () => { if (Tabs.inMap()) { Sheet.open(offlinePage); return; } close(); setTimeout(() => Sheet.open(offlinePage), 300); });
     chip.addEventListener('click', (e) => {
       if (!isOpen()) return;
       e.stopImmediatePropagation();
@@ -5100,7 +5248,7 @@
       addState: () => Sheet.push(statePickerPage),
       addHere: async () => {
         if (!navigator.onLine) { toast({ text: 'Connect to the internet to download maps.' }); return; }
-        if (!state.settings.location || !Loc.supported()) { toast({ text: 'Turn on location in ☰ › Settings first.', duration: 3500 }); return; }
+        if (!state.settings.location || !Loc.supported()) { toast({ text: 'Turn on location in More › Settings first.', duration: 3500 }); return; }
         const last = Loc.last();
         let me = Loc.fresh() || (last && Date.now() - last.t < 10 * 60000 ? last : null);
         if (!me) {
@@ -5149,7 +5297,7 @@
       return '<div class="page-pad">' +
         group(SORTED_PLATES.map((p) =>
           '<button type="button" class="cell" data-action="pick" data-code="' + p.abbr + '"' + (saved.has(p.abbr) ? ' disabled' : '') + '>' +
-            '<span class="plate-badge small">' + p.abbr + '</span><span class="cell-label">' + esc(p.name) + '</span>' +
+            badge(p.abbr, 'small') + '<span class="cell-label">' + esc(p.name) + '</span>' +
             (saved.has(p.abbr) ? '<span class="cell-value">Added</span>' : '<span class="cell-chevron">' + ICON.plus + '</span>') +
           '</button>').join('')) +
         '</div>';
@@ -5169,6 +5317,7 @@
   /** The map: the street map where possible, the built-in outline map otherwise. */
   const MapView = {
     async open(opts) {
+      if (Sheet.isOpen() && docEl.classList.contains('tab-map')) Sheet.close();
       if (GLMap.available() && await GLMap.open(opts)) return;
       SvgMap.open(opts);
     },
@@ -5253,13 +5402,13 @@
         const spotters = knownSpotters().filter((n) => n !== note.by);
         return '<div class="page-pad">' +
           '<div class="detail-hero">' +
-            '<span class="plate-art"><small>' + esc(p.nickname) + '</small><b>' + p.abbr + '</b><small>' + esc(p.name) + '</small></span>' +
+            '<span class="plate-art" style="--accent:var(--r-' + regionOf(p.abbr) + ')"><small>' + esc(p.nickname) + '</small><b>' + p.abbr + '</b><small>' + esc(p.name) + '</small></span>' +
             '<h2>' + esc(p.name) + (p.country === 'Canada' ? ' <span class="tag">Canada</span>' : '') + '</h2>' +
             '<p>Found ' + esc(fmtWhenLong(f.ts)) + '</p>' +
           '</div>' +
           (f.loc ? miniMapHTML(game, recap, { focus: f.loc, abbr }) : '') +
           '<div class="cell-group facts">' + findFacts(game, recap, f, {}) + '</div>' +
-          (!f.loc ? '<p class="group-footer">' + (state.settings.location ? 'The phone couldn’t get a GPS fix in time for this one.' : 'Turn on location in ☰ › Settings to save where you spot plates.') + '</p>' : '') +
+          (!f.loc ? '<p class="group-footer">' + (state.settings.location ? 'The phone couldn’t get a GPS fix in time for this one.' : 'Turn on location in More › Settings to save where you spot plates.') + '</p>' : '') +
           '<h3 class="group-header">Spotted By</h3>' +
           '<div class="cell-group pad">' +
             '<input class="field" id="spotBy" type="text" maxlength="30" placeholder="Who saw it first?" autocapitalize="words" autocomplete="off" autocorrect="off" enterkeyhint="done" value="' + esc(note.by || '') + '">' +
@@ -5337,7 +5486,7 @@
           return '<div class="page-pad"><div class="empty-big">' + ICON.car + '<h3>Your trip will show up here</h3><p>Drives, stops and the plates you spot along the way, day by day. Keep the app open while you ride to record the route.</p></div></div>';
         }
         const badges = (list) => list.length ? '<div class="tl-plates">' + list.map((x) =>
-          '<button type="button" class="plate-badge small" data-action="detail" data-abbr="' + x + '" aria-label="' + esc(plateName(x)) + '">' + x + '</button>').join('') + '</div>' : '';
+          '<button type="button" class="plate-badge small" data-region="' + regionOf(x) + '" data-action="detail" data-abbr="' + x + '" aria-label="' + esc(plateName(x)) + '">' + x + '</button>').join('') + '</div>' : '';
         const range = (it) => formatTime(it.start) + (it.end - it.start >= 60000 ? ' – ' + formatTime(it.end) : '');
         const row = (it) => {
           if (it.type === 'drive') {
@@ -5431,7 +5580,7 @@
           (r.spotters.length > 1 ? group(r.spotters.map((sp, i) => statRow((i === 0 ? '🏆 ' : '') + sp.name, sp.count + (sp.count === 1 ? ' plate' : ' plates'))).join(''), 'Spotters') : '') +
           (r.found ? '<h3 class="group-header">Every Plate, in Order</h3><div class="cell-group">' + r.finds.map((f) =>
             '<button type="button" class="cell find-cell" data-action="detail" data-abbr="' + f.abbr + '">' +
-              '<span class="find-n">' + f.n + '</span><span class="plate-badge">' + f.abbr + '</span>' +
+              '<span class="find-n">' + f.n + '</span>' + badge(f.abbr) +
               '<span class="find-main"><span>' + esc(plateName(f.abbr)) + '</span><small>' + esc(formatFoundTime(f.ts, now) + (formatFoundTime(f.ts, now).includes(':') ? '' : ', ' + formatTime(f.ts)) + (f.loc ? ' · ' + placeLabel(f.loc, true) : '')) + '</small></span>' +
               '<span class="cell-chevron">' + ICON.chevronRight + '</span></button>').join('') + '</div>' : '') +
           (missing.length && missing.length < TOTAL ? '<h3 class="group-header">Still Missing (' + missing.length + ')</h3><div class="cell-group pad"><div class="badge-cloud">' +
@@ -5667,7 +5816,7 @@
   async function newGameFlow() {
     const r = await showAlert({
       title: 'New Game',
-      message: foundCount(state.game) ? 'Your current game (' + foundCount(state.game) + ' found) is kept in My Games.' : 'Give your trip a name, or leave it blank.',
+      message: foundCount(state.game) ? 'Your current game (' + foundCount(state.game) + ' found) is kept in Trips.' : 'Give your trip a name, or leave it blank.',
       input: { value: '', placeholder: 'e.g. Florida Road Trip 2026', maxLength: 60, autocapitalize: 'words' },
       buttons: [{ label: 'Cancel', style: 'cancel', value: false }, { label: 'Start', style: 'preferred', value: true }],
     });
@@ -5677,7 +5826,7 @@
     commit({ animate: true });
     Sheet.close();
     root.scrollTo({ top: 0, behavior: reduceMotion() ? 'auto' : 'smooth' });
-    toast({ text: 'New game started. Your last game is in My Games.', icon: 'check', duration: 5000,
+    toast({ text: 'New game started. Your last trip is in Trips.', icon: 'check', duration: 5000,
       action: { label: 'Undo', undo: true, fn: () => { restoreSnap(before); commit({ animate: true }); } } });
   }
 
@@ -5707,6 +5856,200 @@
     if (Sheet.isOpen()) Sheet.push(recapPage(state.game.id)); else Sheet.open(recapPage(state.game.id));
   }
 
+  /* ---------- Trips tab ---------- */
+
+  const PAST_COLORS = [['#ff8a3d', '#f2455a'], ['#1fb36f', '#2f80ed'], ['#8b5cf6', '#ff5fa2'], ['#14b8c4', '#6c5ce7'], ['#ffbf1f', '#ff8a3d']];
+  function shortDuration(ms) {
+    if (!ms) return '—';
+    const min = Math.round(ms / 60000);
+    if (min < 60) return min + ' min';
+    if (min < 10 * 60) return Math.floor(min / 60) + ' h ' + (min % 60) + ' m';
+    if (min < 48 * 60) return Math.round(min / 60) + ' hr';
+    return Math.round(min / 1440) + ' days';
+  }
+  const act = (action, icon, color, label) =>
+    '<button type="button" class="act" data-action="' + action + '"><span class="act-ic" style="background:' + color + '">' + ICON[icon] + '</span>' + esc(label) + '</button>';
+
+  const tripsTab = {
+    title: 'Trips',
+    render() {
+      const now = Date.now();
+      const g = state.game;
+      const r = computeRecap(g, now);
+      const s = gameSummary(g, now);
+      const meta = [s.dates, s.found + ' of ' + TOTAL + ' plates'];
+      if (r.distanceKm > 0.5) meta.push(dist(r.distanceKm));
+      const others = allGames(state).slice(1);
+      const past = others.map((o, i) => {
+        const os = gameSummary(o, now);
+        const [c1, c2] = PAST_COLORS[i % PAST_COLORS.length];
+        return '<button type="button" class="past-card" data-action="game" data-id="' + o.id + '">' +
+          '<span class="past-th" style="background:linear-gradient(135deg,' + c1 + ',' + c2 + ')">' + os.found + '</span>' +
+          '<span class="past-main"><b>' + esc(o.name || 'Untitled Trip') + '</b><small>' + esc(os.dates) + ' · ' + os.found + ' of ' + TOTAL + (os.status ? ' · ' + os.status : '') + '</small></span>' +
+          '<span class="cell-chevron">' + ICON.chevronRight + '</span></button>';
+      }).join('');
+      return '<h1 class="page-title">Trips</h1>' +
+        '<div class="trip-card">' +
+          '<div class="trip-art">' + miniMapHTML(g, r, {}) +
+            '<span class="trip-live' + (g.endedAt ? ' done' : '') + '"><i></i>' + (g.endedAt ? 'Finished' : 'Current trip') + '</span></div>' +
+          '<div class="trip-body">' +
+            '<h2 class="trip-name">' + esc(g.name || 'Untitled Trip') + '</h2>' +
+            '<p class="trip-meta">' + esc(meta.join(' · ')) + '</p>' +
+            '<div class="bar"><i style="width:' + r.percent + '%"></i></div>' +
+            '<div class="trip-acts">' +
+              act('recap', 'trophy', 'var(--yellow)', 'Recap') +
+              act('timeline', 'car', 'var(--blue)', 'Timeline') +
+              act('stats', 'chart', 'var(--green)', 'Stats') +
+              act('shareGame', 'qr', 'var(--pink)', 'Share') +
+            '</div>' +
+          '</div>' +
+        '</div>' +
+        group(
+          cell({ action: 'name', icon: 'pencil', color: 'var(--orange)', label: 'Trip Name', value: g.name || 'None', chevron: true }) +
+          (g.endedAt
+            ? cell({ action: 'resume', icon: 'restore', color: 'var(--indigo)', label: 'Resume Trip' })
+            : cell({ action: 'finish', icon: 'flag', color: 'var(--indigo)', label: 'Finish Trip' })),
+          null, 'Finish Trip ends this game and shows your recap. You can resume it later.') +
+        '<h3 class="group-header">Past Trips</h3>' +
+        (past || '<p class="tab-note">Trips you finish or set aside will show up here.</p>') +
+        '<button type="button" class="new-trip" data-action="newGame">' + ICON.plus + 'Start a New Trip</button>';
+    },
+    actions: {
+      openMap: () => Tabs.show('map'),
+      recap: () => Sheet.push(recapPage(state.game.id)),
+      timeline: () => Sheet.push(timelinePage(state.game.id)),
+      stats: () => Sheet.push(statsPage),
+      shareGame: () => Sheet.push(sharePage),
+      name: () => renameFlow(state.game.id),
+      finish: () => {
+        if (!foundCount(state.game)) { toast({ text: 'Find a plate first!' }); return; }
+        finishFlow();
+      },
+      resume: () => { state = resumeGame(state, state.game.id); commit(); toast({ text: 'Trip resumed', icon: 'check' }); },
+      newGame: newGameFlow,
+      game: (el) => Sheet.push(gamePage(el.dataset.id)),
+    },
+  };
+
+  /* ---------- Tabs: Plates, Map, Trips, More ---------- */
+
+  const Tabs = (function () {
+    const views = { plates: $('platesView'), trips: $('tripsView'), more: $('moreView') };
+    const pages = { trips: tripsTab, more: moreTab };
+    const bar = $('tabbar');
+    const summary = $('mapSummary');
+    let current = 'plates', back = 'plates';
+    const scrolls = {};
+
+    function mark(name) {
+      docEl.dataset.tab = name;
+      bar.querySelectorAll('.tab').forEach((b) => {
+        const on = b.dataset.tab === name;
+        b.classList.toggle('on', on);
+        if (on) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current');
+      });
+    }
+    function renderView(name) {
+      const pg = pages[name];
+      if (pg) views[name].innerHTML = pg.render();
+    }
+    function show(name) {
+      if (name === current) {
+        if (name !== 'map') root.scrollTo({ top: 0, behavior: reduceMotion() ? 'auto' : 'smooth' });
+        return;
+      }
+      hidePanel();
+      if (document.activeElement === input) input.blur();
+      if (current !== 'map') scrolls[current] = root.scrollY;
+      const prev = current;
+      current = name;
+      mark(name);
+      if (name === 'map') {
+        back = prev;
+        if (pages[prev]) views[prev].innerHTML = '';
+        docEl.classList.add('tab-map');
+        measureDock();
+        renderSummary(false);
+        Promise.resolve(MapView.open()).then(() => renderSummary(true));
+        return;
+      }
+      if (prev === 'map') { docEl.classList.remove('tab-map'); summary.hidden = true; docEl.style.setProperty('--sum-h', '0px'); MapView.close(); }
+      Object.keys(views).forEach((k) => { views[k].hidden = k !== name; });
+      if (pages[prev]) views[prev].innerHTML = '';
+      renderView(name);
+      if (name === 'plates') { render(); fitTitle(); }
+      root.scrollTo(0, scrolls[name] || 0);
+      measureDock();
+      onScroll();
+      if (!reduceMotion()) views[name].animate([{ opacity: 0, transform: 'translateY(8px)' }, { opacity: 1, transform: 'none' }], { duration: 240, easing: EASE });
+    }
+    function refresh() {
+      if (pages[current]) {
+        const y = root.scrollY;
+        renderView(current);
+        root.scrollTo(0, y);
+      }
+      if (current === 'map') renderSummary(true);
+    }
+    /** The map was closed some other way (e.g. a fallback): leave the Map tab if it stays closed. */
+    function mapClosed() {
+      if (current !== 'map') return;
+      setTimeout(() => {
+        if (current === 'map' && !MapView.isOpen()) show(back === 'map' ? 'plates' : back);
+      }, 450);
+    }
+
+    const stat = (v, l) => '<div class="ms-stat"><b>' + esc(v) + '</b><small>' + esc(l) + '</small></div>';
+    function renderSummary(ready) {
+      if (current !== 'map') { summary.hidden = true; return; }
+      const g = state.game;
+      const r = computeRecap(g, Date.now());
+      const canPlay = ready && $('mapLayer').classList.contains('gl') && !$('glPlay').hidden;
+      summary.innerHTML = '<div class="ms-stats">' +
+          stat(r.distanceKm > 0.05 ? dist(r.distanceKm) : '0 ' + (units() === 'km' ? 'km' : 'mi'), 'Driven') +
+          stat(String(r.regions.length), r.regions.length === 1 ? 'State' : 'States') +
+          stat(shortDuration(analyzeTrip(g).drivingMs || r.durationMs), 'Driving') +
+        '</div>' +
+        '<div class="ms-acts">' +
+          (canPlay ? '<button type="button" class="btn primary" data-ms="play">' + ICON.play + 'Play Trip</button>' : '') +
+          '<button type="button" class="btn secondary" data-ms="timeline">' + ICON.car + 'Timeline</button>' +
+        '</div>';
+      summary.hidden = false;
+      requestAnimationFrame(() => docEl.style.setProperty('--sum-h', (summary.hidden ? 0 : summary.offsetHeight + 10) + 'px'));
+    }
+    summary.addEventListener('click', (e) => {
+      const b = e.target.closest('[data-ms]');
+      if (!b) return;
+      if (b.dataset.ms === 'play') $('glPlay').click();
+      if (b.dataset.ms === 'timeline') Sheet.open(timelinePage(state.game.id));
+    });
+
+    bar.addEventListener('click', (e) => {
+      const b = e.target.closest('.tab');
+      if (b) show(b.dataset.tab);
+    });
+    Object.keys(pages).forEach((k) => {
+      views[k].addEventListener('click', (e) => {
+        const t = e.target.closest('[data-action]');
+        if (!t || current !== k) return;
+        const fn = pages[k].actions[t.dataset.action];
+        if (fn) fn(t, e);
+      });
+    });
+    mark('plates');
+    return { show, refresh, mapClosed, current: () => current, inMap: () => current === 'map' };
+  })();
+
+  // How much of the bottom of the screen the dock covers (toasts and the map sit above it).
+  function measureDock() {
+    const dock = $('dock');
+    const top = dock.getBoundingClientRect().top;
+    const h = Math.max(0, root.innerHeight - top);
+    docEl.style.setProperty('--dock-h', Math.round(h) + 'px');
+    if (!docEl.classList.contains('keyboard-open')) docEl.style.setProperty('--dock-space', Math.round(h) + 'px');
+  }
+  if (root.ResizeObserver) new ResizeObserver(() => measureDock()).observe($('dock'));
+
   /* ---------- In-app QR scanner ----------
    * Home Screen web apps can't receive links (iOS opens them in Safari), so the
    * passenger scans the code from inside the app instead. */
@@ -5715,7 +6058,7 @@
     const layer = $('scanner');
     const video = $('scanVideo');
     const hint = $('scanHint');
-    const HINT = 'On the other phone, open ☰ › Share Game, then fit the code inside the square.';
+    const HINT = 'On the other phone, open More › Share This Game, then fit the code inside the square.';
     const canvas = document.createElement('canvas');
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
     let stream = null, timer = null, running = false, detector = null, lastBad = 0, session = 0;
@@ -5784,7 +6127,7 @@
         }
         if (Date.now() - lastBad > 2500) {
           lastBad = Date.now();
-          hint.textContent = 'That code isn’t a License Plate Game code. Scan the code from ☰ › Share Game.';
+          hint.textContent = 'That code isn’t a License Plate Game code. Scan the code from More › Share This Game.';
           setTimeout(() => { if (running) hint.textContent = HINT; }, 3500);
         }
       }
@@ -5830,8 +6173,6 @@
   })();
 
   $('scanBtn').addEventListener('click', () => Scanner.open());
-  $('menuBtn').addEventListener('click', () => { hidePanel(); Sheet.open(menuPage); });
-  $('mapBtn').addEventListener('click', () => { hidePanel(); MapView.open(); });
 
   /* ---------- Service worker ---------- */
 
@@ -5868,6 +6209,7 @@
   applyTheme();
   render();
   fitTitle();
+  measureDock();
   onViewport();
   onScroll();
   requestPersist();

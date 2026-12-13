@@ -7,7 +7,7 @@ dependencies, no build step.
 | File | Purpose |
 | --- | --- |
 | `index.html` | App shell and iOS meta tags |
-| `styles.css` | iOS-style design, light/dark mode, safe areas |
+| `styles.css` | Rounded, colorful iOS-style design (tab bar, plate tiles in region colors), light/dark mode, safe areas |
 | `app.js` | All logic: plate data, name matching, storage, sharing, QR codes, location, maps, recap, UI |
 | `mapdata.js` | Built-in outline map: state/province outlines, lakes and ~1,000 cities, from Natural Earth (public domain). Used when the street map can't load. |
 | `maplibre-gl.mjs`, `maplibre-gl-worker.mjs`, `maplibre-gl.css` | MapLibre GL JS 6.22.0, the open-source library that draws the street map (BSD-3-Clause, see `maplibre-LICENSE.txt`) |
@@ -16,6 +16,14 @@ dependencies, no build step.
 | `manifest.webmanifest` | Install metadata (standalone display, icons) |
 | `icon*.png`, `apple-touch-icon.png`, `favicon-32.png` | App icons (SVG source plus PNG renders) |
 | `tests.html` | Open in a browser to run the test suite |
+
+## Layout
+
+- **Tab bar:** Plates, Map, Trips, More. The quick-add field sits just above it, within thumb reach.
+- **Plates:** progress card, To Find / Found / All switch, and a grid of plate tiles colored by region (West, Midwest, South, Northeast, Canada). Tap a tile to find or un-find it; touch and hold a found tile for its details.
+- **Map:** full-screen trip map with a summary card and Play Trip.
+- **Trips:** the current trip (recap, timeline, stats, share) and past trips.
+- **More:** sharing, While Driving options, settings, backups, and Reset Game.
 
 ## Shipping an update
 
