@@ -331,7 +331,7 @@
       eq(r.status, 'ok');
       eq(r.state.game.found, { TX: 1e12, OH: 1.1e12 });
       eq([r.state.game.name, r.state.game.startedAt], ['', null]);
-      eq(r.state.settings, { appearance: 'system', foundSort: 'recent', location: true, track: true, units: 'mi' });
+      eq(r.state.settings, { appearance: 'system', foundSort: 'recent', location: true, track: true, units: 'mi', roadFill: true, keepAwake: false });
       eq(r.state.restore, null);
     });
     check('unversioned (schema 0) data is migrated without losing progress', () => {
@@ -712,6 +712,92 @@
       eq(a.stops.map((s) => s.kind), ['overnight']);
       ok(a.drivingMs < 5 * 60000, 'overnight is not driving time');
     });
+    group('Filling gaps along roads');
+    // Recorded 2 km, then the app was closed for 2 hours while you drove ~100 km, then recorded again.
+    const gapGame = () => {
+      const t0 = new Date(2026, 11, 5, 9, 0).getTime();
+      const tr = [[t0, 33.0, -84.0], [t0 + 60000, 32.99, -84.0], [t0 + 120000, 32.98, -84.0],
+        [t0 + 2 * 36e5, 32.08, -84.0], [t0 + 2 * 36e5 + 60000, 32.07, -84.0]];
+      return C.sanitizeGame({ startedAt: t0, track: tr, found: { OH: t0 + 30000 }, locs: { OH: { lat: 32.995, lon: -84 } } });
+    };
+    check('decodes the route server’s encoded lines', () => {
+      // Google's documented example, precision 5.
+      const d = C.decodePolyline('_p~iF~ps|U_ulLnnqC_mqNvxq`@', 5);
+      eq(d.map((p) => p.map((v) => +v.toFixed(3))), [[38.5, -120.2], [40.7, -120.95], [43.252, -126.453]]);
+      eq(C.decodePolyline('', 6), []);
+    });
+    check('simplifying keeps the ends and the bends, drops straight-line points', () => {
+      const line = [[0, 0], [0, 0.001], [0, 0.002], [0, 0.003], [0.01, 0.003], [0.02, 0.003]];
+      const out = C.simplifyLine(line, 0.01);
+      eq(out, [[0, 0], [0, 0.003], [0.02, 0.003]]);
+    });
+    check('finds the gap where the app was closed, and only that one', () => {
+      const gaps = C.findGaps(gapGame());
+      eq(gaps.length, 1);
+      ok(gaps[0].km > 95 && gaps[0].km < 105, gaps[0].km);
+      eq(gaps[0].key, gaps[0].a.t + '-' + gaps[0].b.t);
+    });
+    check('no gaps: parked (barely moved), short hops, and GPS glitches', () => {
+      const t0 = Date.UTC(2026, 11, 5, 14);
+      eq(C.findGaps(C.sanitizeGame({ track: [[t0, 33, -84], [t0 + 5 * 36e5, 33.005, -84]] })).length, 0, 'parked');
+      eq(C.findGaps(C.sanitizeGame({ track: [[t0, 33, -84], [t0 + 2 * 60000, 32.97, -84]] })).length, 0, '2 minutes');
+      eq(C.findGaps(C.sanitizeGame({ track: [[t0, 33, -84], [t0 + 5 * 60000, 30, -84]] })).length, 0, '330 km in 5 min');
+      eq(C.findGaps(C.sanitizeGame({})).length, 0, 'empty');
+    });
+    const fakeRoute = (gap, km, sec) => {
+      // An encoded line from one end to the other with a bend, like a real road.
+      const pts = [[gap.a.lat, gap.a.lon], [(gap.a.lat + gap.b.lat) / 2, gap.a.lon + 0.05], [gap.b.lat, gap.b.lon]];
+      let out = '', plat = 0, plon = 0;
+      const enc = (v) => { v = v < 0 ? ~(v << 1) : v << 1; let s = ''; while (v >= 0x20) { s += String.fromCharCode((0x20 | (v & 0x1f)) + 63); v >>= 5; } return s + String.fromCharCode(v + 63); };
+      pts.forEach(([la, lo]) => { const a = Math.round(la * 1e6), b = Math.round(lo * 1e6); out += enc(a - plat) + enc(b - plon); plat = a; plon = b; });
+      return { geometry: out, distance: km * 1000, duration: sec };
+    };
+    check('a route becomes a fill; silly routes are refused', () => {
+      const gap = C.findGaps(gapGame())[0];
+      const f = C.makeFill(gap, fakeRoute(gap, 104, 3900));
+      ok(f && f.p.length === 6 && f.km === 104 && f.s === 3900, JSON.stringify(f));
+      eq(C.makeFill(gap, fakeRoute(gap, 400, 3900)), null, 'way longer than the straight line');
+      eq(C.makeFill(gap, null), null);
+      eq(C.makeFill(gap, { distance: 5 }), null, 'no line');
+    });
+    check('a filled gap: route follows the road, timed to arrive when the app reopened', () => {
+      const g = gapGame();
+      const gap = C.findGaps(g)[0];
+      g.fills[gap.key] = C.makeFill(gap, fakeRoute(gap, 104, 3600));
+      const pts = C.routePoints(g);
+      const est = pts.filter((p) => p.est);
+      eq(est.length, 3);
+      eq(est[0].t, gap.b.t - 3600 * 1000, 'leaves an hour before arriving');
+      eq(est[2].t, gap.b.t);
+      ok(est[1].lon > -83.99, 'goes round the bend');
+    });
+    check('trip stats with a fill: distance by road, wait before leaving is a stop, top speed only from GPS', () => {
+      const g = gapGame();
+      const gap = C.findGaps(g)[0];
+      const before = C.analyzeTrip(g);
+      g.fills[gap.key] = C.makeFill(gap, fakeRoute(gap, 104, 3600));
+      const a = C.analyzeTrip(g);
+      eq(a.stops.length, 1, 'waited about an hour, then drove');
+      ok(Math.abs(a.stops[0].ms - (2 * 36e5 - 120000 - 3600 * 1000)) < 2000, a.stops[0].ms);
+      const km = a.drives.reduce((x, d) => x + d.km, 0);
+      ok(km > 100, 'by road: ' + km);
+      ok(a.drives.some((d) => d.est), 'drive marked as partly estimated');
+      ok(!a.topKmh || a.topKmh < 70, 'top speed from GPS only: ' + a.topKmh);
+      ok(before.drives.length >= 1);
+    });
+    check('fills survive save/load and merging; junk is dropped', () => {
+      const g = gapGame();
+      const gap = C.findGaps(g)[0];
+      g.fills[gap.key] = C.makeFill(gap, fakeRoute(gap, 104, 3600));
+      g.fills['bad key'] = { p: [1, 2, 3, 4], km: 1 };
+      g.fills['1-2'] = { p: 'nope' };
+      g.fills['3-4'] = { fail: Date.now(), bad: true };
+      const back = C.sanitizeGame(JSON.parse(JSON.stringify(g)));
+      eq(Object.keys(back.fills).sort(), ['3-4', gap.key].sort());
+      const merged = C.mergeGames ? C.mergeGames(C.sanitizeGame({}), back) : null;
+      if (merged) ok(merged.fills[gap.key], 'kept when merging');
+    });
+
     check('empty game → empty timeline, no crash', () => {
       const tl = C.buildTimeline(C.sanitizeGame({}));
       eq(tl.days, []); eq(tl.analysis.topKmh, null);

@@ -15,7 +15,7 @@
    * 1. CORE
    * ===================================================================== */
 
-  const APP_VERSION = '1.3.0';
+  const APP_VERSION = '1.4.0';
   const SCHEMA_VERSION = 2;
   const STORAGE_KEY = 'plateSpotter.state';
   const MILESTONES = [10, 25, 50];
@@ -303,13 +303,14 @@
   const isTs = (v) => typeof v === 'number' && isFinite(v) && v > 0 && v < 8.64e15;
   const clone = (o) => JSON.parse(JSON.stringify(o));
   const MAX_TRACK = 20000;
+  const MAX_FILLS = 400;
 
   function newId(now) {
     return Math.floor(now || Date.now()).toString(36) + Math.random().toString(36).slice(2, 7);
   }
 
   function emptyGame() {
-    return { id: '', name: '', createdAt: null, startedAt: null, endedAt: null, found: {}, locs: {}, notes: {}, track: [] };
+    return { id: '', name: '', createdAt: null, startedAt: null, endedAt: null, found: {}, locs: {}, notes: {}, track: [], fills: {} };
   }
 
   function defaultState() {
@@ -317,8 +318,8 @@
       schema: SCHEMA_VERSION,
       game: emptyGame(),
       games: [],
-      settings: { appearance: 'system', foundSort: 'alpha', location: true, track: true, units: 'mi' },
-      ui: { foundCollapsed: false, locAsked: false, locGranted: false },
+      settings: { appearance: 'system', foundSort: 'alpha', location: true, track: true, units: 'mi', roadFill: true, keepAwake: false },
+      ui: { foundCollapsed: false, locAsked: false, locGranted: false, awakeTold: false },
       restore: null,
     };
   }
@@ -377,6 +378,19 @@
       out.track.sort((a, b) => a[0] - b[0]);
       if (out.track.length > MAX_TRACK) out.track = out.track.slice(-MAX_TRACK);
     }
+    if (g.fills && typeof g.fills === 'object') {
+      let n = 0;
+      for (const [k, f] of Object.entries(g.fills)) {
+        if (n >= MAX_FILLS || !/^\d+-\d+$/.test(k) || !f || typeof f !== 'object') continue;
+        if (Array.isArray(f.p) && f.p.length >= 4 && f.p.length <= 8000 && f.p.length % 2 === 0 && f.p.every(isNum) && isNum(f.km) && f.km >= 0) {
+          out.fills[k] = { p: f.p.map((v) => round(v, 5)), km: round(f.km, 2), s: isNum(f.s) && f.s > 0 ? Math.round(f.s) : 0 };
+          n++;
+        } else if (isTs(f.fail)) {
+          out.fills[k] = { fail: f.fail, bad: !!f.bad };
+          n++;
+        }
+      }
+    }
     if (out.endedAt && out.startedAt && out.endedAt < out.startedAt) out.endedAt = null;
     return out;
   }
@@ -399,10 +413,13 @@
     if (typeof st.location === 'boolean') d.settings.location = st.location;
     if (typeof st.track === 'boolean') d.settings.track = st.track;
     if (['mi', 'km'].includes(st.units)) d.settings.units = st.units;
+    if (typeof st.roadFill === 'boolean') d.settings.roadFill = st.roadFill;
+    if (typeof st.keepAwake === 'boolean') d.settings.keepAwake = st.keepAwake;
     const ui = s.ui || {};
     d.ui.foundCollapsed = !!ui.foundCollapsed;
     d.ui.locAsked = !!ui.locAsked;
     d.ui.locGranted = !!ui.locGranted;
+    d.ui.awakeTold = !!ui.awakeTold;
     if (s.restore && typeof s.restore === 'object' && s.restore.game) {
       d.restore = { game: sanitizeGame(s.restore.game), savedAt: isTs(s.restore.savedAt) ? s.restore.savedAt : Date.now() };
     }
@@ -539,6 +556,8 @@
       out.track = out.track.concat(other.track.filter((p) => !seen.has(p[0]))).sort((x, y) => x[0] - y[0]);
       if (out.track.length > MAX_TRACK) out.track = out.track.slice(-MAX_TRACK);
     }
+    // Keep filled-in roads from both (a gap that no longer exists is simply never used).
+    out.fills = Object.assign({}, other.fills || {}, out.fills || {});
     return out;
   }
 
@@ -1064,12 +1083,119 @@
     });
   }
 
-  /** The route: recorded GPS points plus each find's location, in time order, with glitches dropped. */
-  function routePoints(game) {
+  /** Recorded GPS points plus each find's location, in time order. */
+  function basePoints(game) {
     const pts = game.track.map((p) => ({ t: p[0], lat: p[1], lon: p[2] }));
     for (const [a, l] of Object.entries(game.locs)) if (!l.approx || !game.track.length) pts.push({ t: game.found[a], lat: l.lat, lon: l.lon, abbr: a });
     pts.sort((x, y) => x.t - y.t);
     return pts;
+  }
+
+  /** The route: recorded points, with any gaps (app closed) filled in along the roads you most likely took. */
+  function routePoints(game) {
+    return withFills(game, basePoints(game));
+  }
+
+  /* ----- Filling gaps along roads -----
+   * While the app is closed nothing is recorded, so the route has gaps. A gap is filled with the driving
+   * route between its two ends (from a route server), timed so the drive ends when you reopened the app.
+   * Filled stretches are marked est (estimated). */
+  const GAP_MIN_KM = 3, GAP_MIN_MS = 4 * 60000, GAP_MAX_KM = 1500;
+  const gapKey = (a, b) => a.t + '-' + b.t;
+  const gapSource = (game) => (game.track.length >= 2 ? game.track.map((p) => ({ t: p[0], lat: p[1], lon: p[2] })) : basePoints(game));
+
+  /** Gaps worth filling: you moved 3+ km over 4+ minutes with nothing recorded in between. */
+  function findGaps(game) {
+    const pts = gapSource(game);
+    const out = [];
+    for (let i = 1; i < pts.length; i++) {
+      const a = pts[i - 1], b = pts[i];
+      const km = distanceKm(a.lon, a.lat, b.lon, b.lat);
+      const dt = b.t - a.t;
+      if (km < GAP_MIN_KM || dt < GAP_MIN_MS || km > GAP_MAX_KM) continue;
+      if (km / (dt / 36e5) > 250) continue; // faster than a car: a GPS glitch or a merged game
+      out.push({ key: gapKey(a, b), a, b, km });
+    }
+    return out;
+  }
+
+  /** Inserts the filled-in road points between the ends of each filled gap. */
+  function withFills(game, pts) {
+    const fills = game.fills || {};
+    if (!Object.keys(fills).length || pts.length < 2) return pts;
+    const out = [pts[0]];
+    for (let i = 1; i < pts.length; i++) {
+      const a = pts[i - 1], b = pts[i];
+      const f = fills[gapKey(a, b)];
+      if (f && f.p) {
+        const n = f.p.length / 2;
+        const cum = [0];
+        for (let j = 1; j < n; j++) cum.push(cum[j - 1] + distanceKm(f.p[j * 2 - 1], f.p[j * 2 - 2], f.p[j * 2 + 1], f.p[j * 2]));
+        const total = cum[n - 1] || 1;
+        // Assume you waited at the start and drove at the route's usual pace, arriving when the app reopened.
+        const dep = Math.max(a.t, b.t - (f.s || 0) * 1000);
+        for (let j = 0; j < n; j++) out.push({ t: Math.round(dep + ((b.t - dep) * cum[j]) / total), lat: f.p[j * 2], lon: f.p[j * 2 + 1], est: true });
+      }
+      out.push(b);
+    }
+    return out;
+  }
+
+  /** Decodes an encoded polyline (precision 6, as OSRM sends it) into [[lat, lon], ...]. */
+  function decodePolyline(str, precision) {
+    const f = 10 ** (precision || 6);
+    const out = [];
+    let i = 0, lat = 0, lon = 0;
+    while (i < str.length) {
+      for (let k = 0; k < 2; k++) {
+        let shift = 0, result = 0, b;
+        do { b = str.charCodeAt(i++) - 63; result |= (b & 0x1f) << shift; shift += 5; } while (b >= 0x20 && i <= str.length);
+        const d = result & 1 ? ~(result >> 1) : result >> 1;
+        if (k === 0) lat += d; else lon += d;
+      }
+      out.push([lat / f, lon / f]);
+    }
+    return out;
+  }
+
+  /** Keeps a route's shape with fewer points (Douglas-Peucker, tolerance in km). */
+  function simplifyLine(pts, tolKm) {
+    if (pts.length <= 2) return pts.slice();
+    const keep = new Uint8Array(pts.length);
+    keep[0] = keep[pts.length - 1] = 1;
+    const kx = Math.cos((pts[0][0] * Math.PI) / 180) * 111.32, ky = 110.57;
+    const stack = [[0, pts.length - 1]];
+    while (stack.length) {
+      const [s, e] = stack.pop();
+      const ax = pts[s][1] * kx, ay = pts[s][0] * ky, bx = pts[e][1] * kx, by = pts[e][0] * ky;
+      const dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy;
+      let best = -1, bestD = 0;
+      for (let i = s + 1; i < e; i++) {
+        const px = pts[i][1] * kx, py = pts[i][0] * ky;
+        let t = len2 ? ((px - ax) * dx + (py - ay) * dy) / len2 : 0;
+        t = Math.max(0, Math.min(1, t));
+        const d = Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+        if (d > bestD) { bestD = d; best = i; }
+      }
+      if (best > 0 && bestD > tolKm) { keep[best] = 1; stack.push([s, best], [best, e]); }
+    }
+    return pts.filter((_, i) => keep[i]);
+  }
+
+  /** Turns a route server answer into a stored fill, or null if it doesn't look like the trip you made. */
+  function makeFill(gap, route) {
+    if (!route || typeof route.geometry !== 'string' || !isNum(route.distance)) return null;
+    const km = route.distance / 1000;
+    // A route far longer than the straight line (a ferry, a closed road) is more likely wrong than right.
+    if (km > gap.km * 3 + 10) return null;
+    // A trip that would need you to average over 160 km/h isn't the road you took.
+    if (isNum(route.duration) && km / Math.max(1 / 60, (gap.b.t - gap.a.t) / 36e5) > 160) return null;
+    let pts = simplifyLine(decodePolyline(route.geometry, 6), 0.012);
+    if (pts.length > 4000) pts = pts.filter((_, i) => i % Math.ceil(pts.length / 4000) === 0 || i === pts.length - 1);
+    if (pts.length < 2) return null;
+    const p = [];
+    pts.forEach(([la, lo]) => p.push(round(la, 5), round(lo, 5)));
+    return { p, km: round(km, 2), s: isNum(route.duration) ? Math.round(route.duration) : 0 };
   }
 
   function routeDistanceKm(pts) {
@@ -1148,7 +1274,7 @@
   /** Splits the route into drives and stops (gas, food, overnight). Uses only the GPS points. */
   function analyzeTrip(game) {
     // The recorded route is steadier than find locations (two fixes seconds apart can look like a burst of speed).
-    const pts = game.track.length >= 2 ? game.track.map((p) => ({ t: p[0], lat: p[1], lon: p[2] })) : routePoints(game);
+    const pts = withFills(game, gapSource(game));
     const stops = [], drives = [];
     if (pts.length < 2) return { stops, drives, topKmh: null, avgKmh: null, drivingMs: 0 };
     const isJump = (a, b) => {
@@ -1191,7 +1317,8 @@
         // Top speed over any stretch of 2+ km (smooths out GPS jitter).
         let j = 0, acc = 0;
         const step = [];
-        for (let i = 1; i < seg.length; i++) step.push(isJump(seg[i - 1], seg[i]) ? null : distanceKm(seg[i - 1].lon, seg[i - 1].lat, seg[i].lon, seg[i].lat));
+        // Estimated (filled-in) stretches don't count toward top speed: only real GPS readings do.
+        for (let i = 1; i < seg.length; i++) step.push(isJump(seg[i - 1], seg[i]) || seg[i].est ? null : distanceKm(seg[i - 1].lon, seg[i - 1].lat, seg[i].lon, seg[i].lat));
         for (let i = 0; i < step.length; i++) {
           if (step[i] == null) { j = i + 1; acc = 0; continue; }
           acc += step[i];
@@ -1200,7 +1327,7 @@
           if (acc >= 2 && dt >= 1 / 60) top = Math.max(top, acc / dt);
         }
         if (km >= 0.5 && moving > 0) {
-          drives.push({ start: seg[0].t, end: seg[seg.length - 1].t, km, ms: moving, avgKmh: km / (moving / 36e5), topKmh: top ? Math.min(top, 200) : null,
+          drives.push({ start: seg[0].t, end: seg[seg.length - 1].t, km, ms: moving, avgKmh: km / (moving / 36e5), topKmh: top ? Math.min(top, 200) : null, est: seg.some((q) => q.est),
             from: { lat: seg[0].lat, lon: seg[0].lon }, to: { lat: seg[seg.length - 1].lat, lon: seg[seg.length - 1].lon } });
         }
       }
@@ -2007,7 +2134,7 @@
     foundCount, markFound, markNotFound, applyReset, applyRestore, mergeGames, applyImport,
     encodeGame, decodeGame, parseGameLink, parseBackupText, makeBackup,
     computeStats, formatFoundTime, formatDuration,
-    newId, sanitizeLoc, setFindLocation, allGames, gameById, newGame, switchGame, deleteGame, renameGame, finishGame, resumeGame,
+    newId, sanitizeLoc, setFindLocation, basePoints, routePoints, findGaps, withFills, decodePolyline, simplifyLine, makeFill, allGames, gameById, newGame, switchGame, deleteGame, renameGame, finishGame, resumeGame,
     addGames, addTrackPoint, distanceKm, analyzeTrip, buildTimeline, parseBackup, describeFinds, computeRecap, routeDistanceKm, formatDistance, formatHourRange, Geo,
     qrEncode: QR.encode, qrSvg: QR.toSvg, qrDecodeImage: QR.decodeImage, qrDecodeMatrix: QR.decodeMatrix, qrHomography: QR.homography,
   };
@@ -2044,6 +2171,7 @@
     close: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7l10 10M17 7L7 17" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>',
     chevronLeft: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 5l-7 7 7 7" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>',
     plus: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5v14M5 12h14" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"/></svg>',
+    sun: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4" fill="currentColor"/><path d="M12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5M5.3 5.3l1.8 1.8M16.9 16.9l1.8 1.8M5.3 18.7l1.8-1.8M16.9 7.1l1.8-1.8" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
     pause: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6.5" y="5" width="4" height="14" rx="1.2" fill="currentColor"/><rect x="13.5" y="5" width="4" height="14" rx="1.2" fill="currentColor"/></svg>',
     satellite: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l9 5-9 5-9-5 9-5z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/><path d="M3 12.5l9 5 9-5M3 16.5l9 5 9-5" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/></svg>',
     cube: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2.8l8 4.4v9.6l-8 4.4-8-4.4V7.2z M4 7.2l8 4.4 8-4.4 M12 11.6v9.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>',
@@ -2075,6 +2203,7 @@
     }
     render(opts || {});
     Sheet.refresh();
+    try { Awake.sync(); } catch (e) { /* set up later in the file */ }
   }
 
   function requestPersist() {
@@ -3096,6 +3225,7 @@
           cell({ action: 'recap', icon: 'trophy', color: 'var(--orange)', label: 'Trip Recap', chevron: true }) +
           cell({ action: 'timeline', icon: 'car', color: 'var(--blue)', label: 'Timeline', chevron: true }) +
           cell({ action: 'offlineMaps', icon: 'download', color: 'var(--teal)', label: 'Offline Maps', chevron: true }) +
+          (state.game.endedAt ? '' : toggleCell('keepAwake', 'Keep Screen On', state.settings.keepAwake, false, 'sun', 'var(--orange)')) +
           (state.game.endedAt
             ? cell({ action: 'resume', icon: 'restore', color: 'var(--indigo)', label: 'Resume Trip' })
             : cell({ action: 'finish', icon: 'flag', color: 'var(--indigo)', label: 'Finish Trip' })) +
@@ -3116,7 +3246,7 @@
         group(cell({ action: 'settings', icon: 'gear', color: 'var(--gray)', label: 'Settings', chevron: true })) +
         restore +
         '<div class="danger-zone">' + group(cell({ action: 'reset', label: 'Reset Game', cls: 'destructive centered' })) + '</div>' +
-        '<p class="version">The License Plate Game ' + APP_VERSION + '</p>' +
+        '<p class="version">The License Plate Game ' + APP_VERSION + '<br>Contact: <a href="mailto:' + CONTACT_EMAIL + '">' + CONTACT_EMAIL + '</a></p>' +
         '</div>';
     },
     actions: {
@@ -3126,6 +3256,7 @@
       recap: () => Sheet.push(recapPage(state.game.id)),
       timeline: () => Sheet.push(timelinePage(state.game.id)),
       offlineMaps: () => Sheet.push(offlinePage),
+      keepAwake: () => toggleKeepAwake(),
       finish: () => {
         if (!foundCount(state.game)) { toast({ text: 'Find a plate first!' }); return; }
         finishFlow();
@@ -3179,8 +3310,9 @@
     },
   };
 
-  function toggleCell(action, label, on, disabled) {
+  function toggleCell(action, label, on, disabled, icon, color) {
     return '<button type="button" class="cell toggle-cell" role="switch" aria-checked="' + on + '" data-action="' + action + '"' + (disabled ? ' disabled' : '') + '>' +
+      (icon ? '<span class="cell-icon" style="background:' + color + '">' + ICON[icon] + '</span>' : '') +
       '<span class="cell-label">' + esc(label) + '</span><span class="switch' + (on ? ' on' : '') + '" aria-hidden="true"></span></button>';
   }
 
@@ -3200,6 +3332,17 @@
         toggleCell('trackToggle', 'Record Route While Open', state.settings.track && state.settings.location, !state.settings.location) +
       '</div>' +
       '<p class="group-footer">' + esc(msg) + '</p>' +
+      '<h3 class="group-header">While Driving</h3>' +
+      '<div class="cell-group">' +
+        toggleCell('keepAwake', 'Keep Screen On', state.settings.keepAwake) +
+        toggleCell('roadFill', 'Fill Gaps Along Roads', state.settings.roadFill) +
+      '</div>' +
+      '<p class="group-footer">iPhone pauses location when the screen locks. Keep Screen On stops that while the app is open; keep the phone plugged in. ' +
+        'When the app was closed, Fill Gaps Along Roads draws the roads you most likely drove (dotted on the map), once you have signal.</p>' +
+      '<p class="group-footer">Road routes: <a href="https://routing.openstreetmap.de/about.html" target="_blank" rel="noopener">OSRM server by FOSSGIS e.V.</a> ' +
+        'Data © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors (ODbL), ' +
+        '<a href="https://www.openstreetmap.org/fixthemap" target="_blank" rel="noopener">report a map error</a>. ' +
+        'Only the two ends of each gap are sent. App contact: <a href="mailto:' + CONTACT_EMAIL + '">' + CONTACT_EMAIL + '</a></p>' +
       '<h3 class="group-header">Distances</h3>' +
       '<div class="cell-group pad">' + segmented('units', [['mi', 'Miles'], ['km', 'Kilometers']], state.settings.units) + '</div>';
   }
@@ -3239,6 +3382,8 @@
         commit();
       },
       trackToggle: () => { state.settings.track = !state.settings.track; commit(); },
+      keepAwake: () => toggleKeepAwake(),
+      roadFill: () => { state.settings.roadFill = !state.settings.roadFill; commit(); if (state.settings.roadFill) GapFill.soon(300); },
     },
   };
 
@@ -3314,7 +3459,7 @@
       }
       const g = state.game;
       if (state.settings.track && !g.endedAt && foundCount(g) > 0 && l.acc <= 150) {
-        if (addTrackPoint(state, l.t, l.lat, l.lon)) { saveSoon(); MapView.refreshRoute(); }
+        if (addTrackPoint(state, l.t, l.lat, l.lon)) { saveSoon(); MapView.refreshRoute(); GapFill.soon(); }
       }
       MapView.onFix(l);
     }
@@ -3376,6 +3521,117 @@
       },
     };
   })();
+
+  /* ---------- Filling route gaps along roads ----------
+   * Uses the free OSRM route server run by FOSSGIS e.V. Their rules: at most one request per second,
+   * light personal use, show where the data comes from, and an email address on the website. */
+  const ROUTE_SERVER = 'https://routing.openstreetmap.de/routed-car/route/v1/driving/';
+  const CONTACT_EMAIL = 'johnsitzman@gmail.com';
+
+  const GapFill = (function () {
+    let busy = false, timer = null, lastReq = 0;
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+    async function request(gap) {
+      const since = Date.now() - lastReq;
+      if (since < 1100) await wait(1100 - since);
+      lastReq = Date.now();
+      const c = (p) => p.lon.toFixed(5) + ',' + p.lat.toFixed(5);
+      const url = ROUTE_SERVER + c(gap.a) + ';' + c(gap.b) + '?overview=full&geometries=polyline6&steps=false&generate_hints=false';
+      const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const to = setTimeout(() => ctl && ctl.abort(), 20000);
+      try {
+        const r = await fetch(url, { credentials: 'omit', signal: ctl ? ctl.signal : undefined });
+        if (r.status === 400 || r.status === 404) return { code: 'NoRoute' };
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        return await r.json();
+      } finally { clearTimeout(to); }
+    }
+    async function run() {
+      timer = null;
+      if (busy || !state.settings.roadFill || !navigator.onLine) return;
+      busy = true;
+      let errors = 0, done = 0;
+      try {
+        while (done < 20 && errors < 3) {
+          const id = state.game.id;
+          const now = Date.now();
+          const fills = state.game.fills || {};
+          const gap = findGaps(state.game).find((x) => { const f = fills[x.key]; return !f || (f.fail && !f.bad && now - f.fail > 6 * 36e5); });
+          if (!gap) break;
+          done++;
+          let res = null, err = false;
+          try { res = await request(gap); } catch (e) { err = true; errors++; }
+          if (err && !navigator.onLine) break;
+          const g = gameById(state, id);
+          if (!g) break;
+          if (!g.fills) g.fills = {};
+          if (res && res.code === 'Ok' && res.routes && res.routes[0]) g.fills[gap.key] = makeFill(gap, res.routes[0]) || { fail: now, bad: true };
+          else if (res && res.code) g.fills[gap.key] = { fail: now, bad: true };
+          else g.fills[gap.key] = { fail: now, bad: false };
+          saveSoon();
+          if (g === state.game) { MapView.refreshRoute(); MapView.refresh(); }
+        }
+      } finally { busy = false; }
+    }
+    function soon(ms) {
+      if (timer) return;
+      timer = setTimeout(run, ms == null ? 6000 : ms);
+    }
+    root.addEventListener('online', () => soon(2000));
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') soon(5000); });
+    return { run, soon, busy: () => busy };
+  })();
+
+  /* ---------- Keep the screen on while driving ----------
+   * iPhone stops web apps (and their location) when the screen locks, so a mounted, plugged-in phone
+   * with the screen kept on records the whole route. */
+  const Awake = (function () {
+    let lock = null, pending = false;
+    const supported = () => !!(navigator.wakeLock && navigator.wakeLock.request);
+    const wanted = () => state.settings.keepAwake && !state.game.endedAt;
+    async function acquire() {
+      if (lock || pending || !supported() || document.visibilityState !== 'visible') return;
+      pending = true;
+      try {
+        lock = await navigator.wakeLock.request('screen');
+        lock.addEventListener('release', () => { lock = null; update(); });
+      } catch (e) { lock = null; }
+      pending = false;
+      if (!wanted() && lock) release();
+      update();
+    }
+    function release() {
+      if (lock) { const l = lock; lock = null; l.release().catch(() => {}); }
+      update();
+    }
+    function update() { docEl.classList.toggle('screen-awake', !!lock); }
+    function sync() { if (wanted()) acquire(); else release(); }
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') sync(); });
+    return { sync, supported, active: () => !!lock };
+  })();
+
+  async function toggleKeepAwake() {
+    state.settings.keepAwake = !state.settings.keepAwake;
+    commit();
+    if (!state.settings.keepAwake) return;
+    if (!Awake.supported()) {
+      showAlert({
+        title: 'Not Available on This iPhone',
+        message: 'This version of iOS can’t keep the screen on for web apps. Instead, open Settings › Display & Brightness › Auto-Lock and choose Never while you drive (remember to change it back).',
+        buttons: [{ label: 'OK', style: 'cancel' }],
+      });
+      return;
+    }
+    if (!state.ui.awakeTold) {
+      state.ui.awakeTold = true;
+      saveQuiet();
+      showAlert({
+        title: 'Screen Stays On',
+        message: 'While this app is open, your iPhone won’t lock, so your route keeps recording. Keep it plugged in. It turns off by itself when you finish the trip.',
+        buttons: [{ label: 'OK', style: 'cancel' }],
+      });
+    }
+  }
 
   /** Asked once (first launch of this version): explain, then let iOS ask for permission. */
   async function askLocationOnce() {
@@ -3983,21 +4239,28 @@
     }
 
     // ----- data for the map -----
+    /** The route as two sets of lines: recorded (solid) and filled in along roads (dotted). */
     function routeGeo() {
-      const lines = [];
-      let cur = [], prev = null;
+      const real = [], est = [];
+      let cur = null, curEst = false, prev = null;
+      const flush = () => { if (cur && cur.length > 1) (curEst ? est : real).push(cur); cur = null; };
       recap.route.forEach((p) => {
         if (prev) {
           const km = distanceKm(prev.lon, prev.lat, p.lon, p.lat);
           const h = Math.max(1 / 60, (p.t - prev.t) / 36e5);
-          if ((km > 5 && km / h > 250) || km > 400) { if (cur.length > 1) lines.push(cur); cur = []; }
+          if ((km > 5 && km / h > 250) || km > 400) { flush(); prev = p; return; }
+          const e = !!(p.est || prev.est);
+          if (!cur || e !== curEst) { flush(); cur = [[prev.lon, prev.lat]]; curEst = e; }
+          cur.push([p.lon, p.lat]);
         }
-        cur.push([p.lon, p.lat]);
         prev = p;
       });
-      if (cur.length > 1) lines.push(cur);
-      return { type: 'Feature', properties: {}, geometry: { type: 'MultiLineString', coordinates: lines } };
+      flush();
+      const line = (coords, e) => ({ type: 'Feature', properties: { est: e }, geometry: { type: 'MultiLineString', coordinates: coords } });
+      return { type: 'FeatureCollection', features: [line(real, false), line(est, true)] };
     }
+    const hasFills = () => Object.values(game.fills || {}).some((f) => f.p);
+    const ROUTE_ATTRIB = 'Road routes: <a href="https://routing.openstreetmap.de/about.html" target="_blank" rel="noopener">FOSSGIS OSRM</a>, <a href="https://www.openstreetmap.org/fixthemap" target="_blank" rel="noopener">report a map error</a>';
     function findsGeo(maxTs) {
       return {
         type: 'FeatureCollection',
@@ -4097,12 +4360,14 @@
       }
 
       const labels = firstSymbolLayer();
-      map.addSource('route', { type: 'geojson', data: routeGeo() });
+      map.addSource('route', Object.assign({ type: 'geojson', data: routeGeo() }, hasFills() ? { attribution: ROUTE_ATTRIB } : {}));
       map.addSource('route-play', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
       map.addLayer({ id: 'route-casing', type: 'line', source: 'route', layout: { 'line-cap': 'round', 'line-join': 'round' },
         paint: { 'line-color': dark ? '#001a33' : '#ffffff', 'line-width': ['interpolate', ['linear'], ['zoom'], 4, 5, 12, 10], 'line-opacity': 0.9 } }, labels);
-      map.addLayer({ id: 'route-line', type: 'line', source: 'route', layout: { 'line-cap': 'round', 'line-join': 'round' },
+      map.addLayer({ id: 'route-line', type: 'line', source: 'route', filter: ['!=', ['get', 'est'], true], layout: { 'line-cap': 'round', 'line-join': 'round' },
         paint: { 'line-color': '#0a84ff', 'line-width': ['interpolate', ['linear'], ['zoom'], 4, 2.6, 12, 5.5] } }, labels);
+      map.addLayer({ id: 'route-est', type: 'line', source: 'route', filter: ['==', ['get', 'est'], true], layout: { 'line-cap': 'butt', 'line-join': 'round' },
+        paint: { 'line-color': '#0a84ff', 'line-width': ['interpolate', ['linear'], ['zoom'], 4, 2.6, 12, 5.5], 'line-dasharray': [1.6, 1.2] } }, labels);
       map.addLayer({ id: 'route-play', type: 'line', source: 'route-play', layout: { 'line-cap': 'round', 'line-join': 'round' },
         paint: { 'line-color': '#5ac8fa', 'line-width': ['interpolate', ['linear'], ['zoom'], 4, 4, 12, 8] } }, labels);
 
@@ -4143,7 +4408,7 @@
       map.setLayoutProperty('sat', 'visibility', satellite ? 'visible' : 'none');
       // Satellite = photo + roads and names on top (like Google's hybrid view).
       map.getStyle().layers.forEach((l) => {
-        if (['sat', 'outline-sea', 'outline-land', 'outline-line', 'found-states', 'route-casing', 'route-line', 'route-play', 'stops', 'finds-cluster', 'finds-count', 'finds-pin', 'finds-sel'].includes(l.id)) return;
+        if (['sat', 'outline-sea', 'outline-land', 'outline-line', 'found-states', 'route-casing', 'route-line', 'route-est', 'route-play', 'stops', 'finds-cluster', 'finds-count', 'finds-pin', 'finds-sel'].includes(l.id)) return;
         if (l.type === 'line' && /highway|road|bridge|tunnel|railway|aeroway|path|waterway|transit/.test(l.id)) {
           map.setLayoutProperty(l.id, 'visibility', satellite ? 'none' : 'visible');
           return;
@@ -5080,6 +5345,7 @@
               '<strong>Drove ' + esc(dist(it.km)) + '</strong>' +
               '<span>' + esc(cityShort(it.from) + ' → ' + cityShort(it.to)) + '</span>' +
               '<small>' + esc(range(it) + ' · ' + formatGap(it.ms) + ' · avg ' + speed(it.avgKmh) + (it.topKmh ? ' · top ' + speed(it.topKmh) : '')) + '</small>' +
+              (it.est ? '<small class="tl-est">Part of this route was filled in along the roads while the app was closed.</small>' : '') +
               badges(it.plates) + '</div></div>';
           }
           if (it.type === 'stop') {
@@ -5606,6 +5872,8 @@
   onScroll();
   requestPersist();
   Loc.boot();
+  Awake.sync();
+  GapFill.soon(4000);
   setupServiceWorker();
   if (loaded.status === 'recovered') {
     toast({ text: 'Saved data was damaged, so a fresh game was started. The old data was kept aside.', duration: 7000 });

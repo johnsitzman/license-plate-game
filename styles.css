@@ -1439,6 +1439,9 @@ button.cell .cell-value { max-width: 55%; white-space: nowrap; overflow: hidden;
 .pill[disabled] { opacity: 0.4; }
 .group-footer.intro { margin-top: 0; }
 
+small.tl-est { color: var(--label-3, var(--label-2)); font-style: italic; }
+.version a, .group-footer a { color: var(--blue); text-decoration: none; }
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.01ms !important;
