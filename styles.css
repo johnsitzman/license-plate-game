@@ -1,57 +1,73 @@
-/* The License Plate Game: a rounded, colorful iOS design. Tokens first, then components. */
+/* The License Plate Game: the Plate Pal look. Flat colors, ink outlines and crisp sticker shadows. Tokens first, then components. */
 
 :root {
   --font: ui-rounded, "SF Pro Rounded", -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, "Helvetica Neue", Helvetica, Arial, sans-serif;
 
-  --bg: #f3f2f8;
-  --cell: #ffffff;
-  --cell-pressed: #ecebf3;
-  --elevated: #ffffff;
-  --label: #17162b;
-  --label-2: #6e6c85;
-  --label-3: #a9a7bd;
-  --label-found: #4b4966;
-  --sep: rgba(23, 22, 43, 0.09);
-  --fill: rgba(118, 116, 150, 0.12);
-  --fill-2: rgba(118, 116, 150, 0.2);
-  --bar: rgba(243, 242, 248, 0.82);
-  --glass: rgba(255, 255, 255, 0.74);
-  --alert-bg: rgba(250, 250, 253, 0.94);
-  --alert-sep: rgba(23, 22, 43, 0.12);
-  --seg-selected: #ffffff;
-  --toast-bg: #ffffff;
-  --toast-fg: #17162b;
-  --clear-x: #ffffff;
-  --badge-bg: #ffffff;
-  --badge-border: rgba(23, 22, 43, 0.16);
-  --tab-cut: #ffffff;
-  --shadow-card: 0 1px 2px rgba(23, 22, 43, 0.05), 0 8px 24px rgba(23, 22, 43, 0.07);
-  --shadow-pop: 0 10px 34px rgba(23, 22, 43, 0.16), 0 1px 3px rgba(23, 22, 43, 0.06);
+  --bg: #f7f1e3;
+  --cell: #fffcf5;
+  --cell-pressed: #f3ecdc;
+  --elevated: #fffcf5;
+  --label: #26215c;
+  --label-2: #6a6590;
+  --label-3: #a5a0bf;
+  --label-found: #4a4573;
+  --sep: rgba(38, 33, 92, 0.1);
+  --fill: rgba(38, 33, 92, 0.07);
+  --fill-2: rgba(38, 33, 92, 0.13);
+  --bar: rgba(247, 241, 227, 0.9);
+  --glass: rgba(255, 252, 245, 0.9);
+  --alert-bg: #fffcf5;
+  --alert-sep: rgba(38, 33, 92, 0.14);
+  --seg-selected: #fffcf5;
+  --toast-bg: #fffcf5;
+  --toast-fg: #26215c;
+  --clear-x: #fffcf5;
+  --badge-bg: #fffcf5;
+  --badge-border: rgba(38, 33, 92, 0.16);
+  --tab-cut: #fffcf5;
+  /* Sticker look: a thin ink outline plus a crisp offset shadow, no blur. */
+  --line: rgba(38, 33, 92, 0.13);
+  --edge: #e7dcc4;
+  --shadow-card: 0 0 0 1.5px var(--line), 0 4px 0 var(--edge);
+  --shadow-pop: 0 0 0 1.5px var(--line), 0 6px 0 var(--edge), 0 18px 34px rgba(38, 33, 92, 0.14);
 
-  --accent: #6c5ce7;
-  --accent-2: #8e7cff;
+  /* Plate Pal palette (from the app icon). */
+  --ink: #26215c;
+  --plate: #fbf6ea;
+  --plate-line: #26215c;
+  --bolt: #ddd3bd;
+  --cheek: #ff8fa3;
+  --coral: #f2455a;
+  --teal-hi: #14b8a6;
+  --teal-edge: #0b7d71;
+  --sticker: #1fb36f;
+  --sticker-edge: #13804f;
+
+  --accent: #0e8f81;
+  --accent-2: #14b8a6;
   --accent-ink: #ffffff;
-  --hero-a: #6c5ce7;
-  --hero-b: #8e5cf6;
-  --hero-pink: #ff7ab6;
-  --hero-sky: #4fa3ff;
+  --accent-edge: #0a6b61;
+  --hero-a: #14b8a6;
+  --hero-b: #14b8a6;
+  --hero-pink: #ff8fa3;
+  --hero-sky: #14b8a6;
 
   /* Region colors for plate tiles. */
-  --r-west: #8b5cf6;
-  --r-midwest: #1fb36f;
-  --r-south: #ff8a3d;
-  --r-northeast: #2f80ed;
+  --r-west: #7c5cf0;
+  --r-midwest: #1fa866;
+  --r-south: #f47a32;
+  --r-northeast: #2f7fe6;
   --r-canada: #f2455a;
 
-  --blue: #2f80ed;
-  --green: #22c55e;
-  --red: #f2455a;
-  --orange: #ff8a3d;
-  --indigo: #6c5ce7;
-  --teal: #14b8c4;
-  --gray: #8e8ca8;
-  --yellow: #ffbf1f;
-  --pink: #ff5fa2;
+  --blue: #2f7fe6;
+  --green: #1fb36f;
+  --red: #e5384d;
+  --orange: #f47a32;
+  --indigo: #6a55e0;
+  --teal: #14b8a6;
+  --gray: #8e8aa8;
+  --yellow: #ffb820;
+  --pink: #ff6f96;
 
   --safe-t: env(safe-area-inset-top, 0px);
   --safe-b: env(safe-area-inset-bottom, 0px);
@@ -65,86 +81,98 @@
   color-scheme: light;
 }
 
-/* Dark palette: deep navy-purple rather than flat black. */
+/* Dark palette: the night-drive navy from the icon's ink. */
 :root[data-theme="dark"] {
-  --bg: #0c0b14;
-  --cell: #1a1926;
-  --cell-pressed: #262435;
-  --elevated: #22212f;
-  --label: #f4f3ff;
-  --label-2: #a09db8;
-  --label-3: #646280;
-  --label-found: #c9c7dd;
-  --sep: rgba(255, 255, 255, 0.08);
-  --fill: rgba(160, 157, 200, 0.15);
-  --fill-2: rgba(160, 157, 200, 0.24);
-  --bar: rgba(12, 11, 20, 0.8);
-  --glass: rgba(34, 33, 47, 0.76);
-  --alert-bg: rgba(34, 33, 47, 0.96);
-  --alert-sep: rgba(255, 255, 255, 0.1);
-  --seg-selected: #34324a;
-  --toast-bg: #2a2939;
-  --toast-fg: #f4f3ff;
-  --clear-x: #1a1926;
-  --badge-bg: #22212f;
-  --badge-border: rgba(255, 255, 255, 0.16);
-  --tab-cut: #22212f;
-  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.4), 0 8px 24px rgba(0, 0, 0, 0.3);
-  --shadow-pop: 0 10px 34px rgba(0, 0, 0, 0.55);
-  --accent: #8e7cff;
-  --accent-2: #a797ff;
-  --r-west: #9d74ff;
+  --bg: #141133;
+  --cell: #211d4d;
+  --cell-pressed: #2b265c;
+  --elevated: #2a2560;
+  --label: #fbf6ea;
+  --label-2: #b3add6;
+  --label-3: #77719f;
+  --label-found: #d9d3ec;
+  --sep: rgba(251, 246, 234, 0.09);
+  --fill: rgba(251, 246, 234, 0.08);
+  --fill-2: rgba(251, 246, 234, 0.14);
+  --bar: rgba(20, 17, 51, 0.9);
+  --glass: rgba(33, 29, 77, 0.94);
+  --alert-bg: #2a2560;
+  --alert-sep: rgba(251, 246, 234, 0.12);
+  --seg-selected: #353072;
+  --toast-bg: #2a2560;
+  --toast-fg: #fbf6ea;
+  --clear-x: #211d4d;
+  --badge-bg: #2a2560;
+  --badge-border: rgba(251, 246, 234, 0.16);
+  --tab-cut: #2a2560;
+  --line: rgba(251, 246, 234, 0.1);
+  --edge: #0a0824;
+  --shadow-card: 0 0 0 1.5px var(--line), 0 4px 0 var(--edge);
+  --shadow-pop: 0 0 0 1.5px var(--line), 0 6px 0 var(--edge), 0 18px 34px rgba(0, 0, 0, 0.4);
+  --plate: #f1eadb;
+  --bolt: #d3c8b0;
+  --accent: #2fd0bb;
+  --accent-2: #14b8a6;
+  --accent-ink: #0d2b33;
+  --accent-edge: #0b7d71;
+  --r-west: #9a80ff;
   --r-midwest: #2cc57d;
   --r-south: #ff9550;
   --r-northeast: #4a93ff;
   --r-canada: #ff5a6c;
   --blue: #4a93ff;
-  --green: #30d158;
+  --green: #2cc57d;
   --red: #ff5a6c;
   --orange: #ff9550;
-  --indigo: #8e7cff;
-  --teal: #2ccfd9;
+  --indigo: #9a80ff;
+  --teal: #2fd0bb;
   color-scheme: dark;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --bg: #0c0b14;
-    --cell: #1a1926;
-    --cell-pressed: #262435;
-    --elevated: #22212f;
-    --label: #f4f3ff;
-    --label-2: #a09db8;
-    --label-3: #646280;
-    --label-found: #c9c7dd;
-    --sep: rgba(255, 255, 255, 0.08);
-    --fill: rgba(160, 157, 200, 0.15);
-    --fill-2: rgba(160, 157, 200, 0.24);
-    --bar: rgba(12, 11, 20, 0.8);
-    --glass: rgba(34, 33, 47, 0.76);
-    --alert-bg: rgba(34, 33, 47, 0.96);
-    --alert-sep: rgba(255, 255, 255, 0.1);
-    --seg-selected: #34324a;
-    --toast-bg: #2a2939;
-    --toast-fg: #f4f3ff;
-    --clear-x: #1a1926;
-    --badge-bg: #22212f;
-    --badge-border: rgba(255, 255, 255, 0.16);
-    --tab-cut: #22212f;
-    --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.4), 0 8px 24px rgba(0, 0, 0, 0.3);
-    --shadow-pop: 0 10px 34px rgba(0, 0, 0, 0.55);
-    --accent: #8e7cff;
-    --accent-2: #a797ff;
-    --r-west: #9d74ff;
+    --bg: #141133;
+    --cell: #211d4d;
+    --cell-pressed: #2b265c;
+    --elevated: #2a2560;
+    --label: #fbf6ea;
+    --label-2: #b3add6;
+    --label-3: #77719f;
+    --label-found: #d9d3ec;
+    --sep: rgba(251, 246, 234, 0.09);
+    --fill: rgba(251, 246, 234, 0.08);
+    --fill-2: rgba(251, 246, 234, 0.14);
+    --bar: rgba(20, 17, 51, 0.9);
+    --glass: rgba(33, 29, 77, 0.94);
+    --alert-bg: #2a2560;
+    --alert-sep: rgba(251, 246, 234, 0.12);
+    --seg-selected: #353072;
+    --toast-bg: #2a2560;
+    --toast-fg: #fbf6ea;
+    --clear-x: #211d4d;
+    --badge-bg: #2a2560;
+    --badge-border: rgba(251, 246, 234, 0.16);
+    --tab-cut: #2a2560;
+    --line: rgba(251, 246, 234, 0.1);
+    --edge: #0a0824;
+    --shadow-card: 0 0 0 1.5px var(--line), 0 4px 0 var(--edge);
+    --shadow-pop: 0 0 0 1.5px var(--line), 0 6px 0 var(--edge), 0 18px 34px rgba(0, 0, 0, 0.4);
+    --plate: #f1eadb;
+    --bolt: #d3c8b0;
+    --accent: #2fd0bb;
+    --accent-2: #14b8a6;
+    --accent-ink: #0d2b33;
+    --accent-edge: #0b7d71;
+    --r-west: #9a80ff;
     --r-midwest: #2cc57d;
     --r-south: #ff9550;
     --r-northeast: #4a93ff;
     --r-canada: #ff5a6c;
     --blue: #4a93ff;
-    --green: #30d158;
+    --green: #2cc57d;
     --red: #ff5a6c;
     --orange: #ff9550;
-    --indigo: #8e7cff;
-    --teal: #2ccfd9;
+    --indigo: #9a80ff;
+    --teal: #2fd0bb;
     color-scheme: dark;
   }
 }
@@ -290,18 +318,12 @@ html[data-tab="trips"] .nav-center, html[data-tab="more"] .nav-center { display:
   border-radius: 28px;
   color: #fff;
   overflow: hidden;
-  background:
-    radial-gradient(120% 140% at 100% 0%, var(--hero-pink) 0%, transparent 46%),
-    radial-gradient(120% 120% at 0% 100%, var(--hero-sky) 0%, transparent 52%),
-    linear-gradient(135deg, var(--hero-a), var(--hero-b));
-  box-shadow: 0 12px 30px color-mix(in srgb, var(--hero-a) 38%, transparent);
+  background: var(--teal-hi);
+  box-shadow: 0 6px 0 var(--teal-edge);
 }
 .progress-card.complete {
-  background:
-    radial-gradient(120% 140% at 100% 0%, #ffd166 0%, transparent 46%),
-    radial-gradient(120% 120% at 0% 100%, #2cc57d 0%, transparent 55%),
-    linear-gradient(135deg, #12b76a, #0ea5a4);
-  box-shadow: 0 12px 30px rgba(18, 183, 106, 0.35);
+  background: var(--sticker);
+  box-shadow: 0 6px 0 var(--sticker-edge);
 }
 .pc-spark { position: absolute; color: rgba(255, 255, 255, 0.55); pointer-events: none; }
 .pc-spark.s1 { right: 22px; top: 16px; width: 18px; }
@@ -446,8 +468,8 @@ html[data-tab="trips"] .nav-center, html[data-tab="more"] .nav-center { display:
 .check svg { width: 15px; height: 15px; }
 
 .found .row {
-  background: linear-gradient(160deg, color-mix(in srgb, var(--c) 86%, #fff), var(--c));
-  box-shadow: 0 8px 18px color-mix(in srgb, var(--c) 32%, transparent);
+  background: var(--c);
+  box-shadow: 0 4px 0 color-mix(in srgb, var(--c) 64%, #000);
 }
 .found .tile-abbr, .found .row-name { color: #fff; }
 .found .row-name { opacity: 0.92; }
@@ -694,7 +716,7 @@ html.keyboard-open .tabbar { display: none; }
 .trip-name { margin: 0; font-size: 21px; font-weight: 800; letter-spacing: -0.3px; overflow-wrap: anywhere; }
 .trip-meta { margin: 3px 0 0; font-size: 14px; font-weight: 600; color: var(--label-2); }
 .bar { height: 10px; border-radius: 5px; background: var(--fill); margin-top: 12px; overflow: hidden; }
-.bar i { display: block; height: 100%; border-radius: 5px; background: linear-gradient(90deg, var(--hero-a), var(--hero-pink)); transition: width 0.5s var(--ease); }
+.bar i { display: block; height: 100%; border-radius: 5px; background: var(--accent-2); transition: width 0.5s var(--ease); }
 .trip-acts { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-top: 14px; }
 .act {
   min-height: 72px;
@@ -1438,7 +1460,7 @@ html.map-open, html.map-open body { overflow: hidden; }
   height: 92px;
   border-radius: 12px;
   border: 3px solid var(--label-3);
-  background: linear-gradient(var(--badge-bg), color-mix(in srgb, var(--accent) 6%, var(--badge-bg)));
+  background: var(--plate);
   box-shadow: inset 0 0 0 3px var(--badge-bg), inset 0 0 0 4.5px var(--badge-border);
 }
 .plate-art b { font-size: 40px; line-height: 44px; letter-spacing: 4px; font-weight: 800; color: var(--label); }
@@ -1499,7 +1521,7 @@ html.map-open, html.map-open body { overflow: hidden; }
   padding: 22px 20px 20px;
   border-radius: 18px;
   color: #fff;
-  background: linear-gradient(135deg, #0a84ff, #5e5ce6);
+  background: var(--teal-hi);
   text-align: center;
 }
 .recap-hero .eyebrow { margin: 0; color: rgba(255, 255, 255, 0.8); text-transform: uppercase; font-size: 12px; font-weight: 700; letter-spacing: 0.6px; }
@@ -1749,24 +1771,18 @@ html:not(.tab-map) .map-summary { display: none !important; }
 /* Mini map + misc pieces in the new style */
 .mini-map { border-radius: 22px; }
 .mini-map-label { border-radius: 16px; font-weight: 700; }
-.recap-hero {
-  border-radius: 28px;
-  background:
-    radial-gradient(120% 140% at 100% 0%, var(--hero-pink) 0%, transparent 46%),
-    radial-gradient(120% 120% at 0% 100%, var(--hero-sky) 0%, transparent 52%),
-    linear-gradient(135deg, var(--hero-a), var(--hero-b));
-}
+.recap-hero { border-radius: 28px; background: var(--teal-hi); box-shadow: 0 6px 0 var(--teal-edge); }
 .tile { border-radius: 20px; box-shadow: var(--shadow-card); }
 .tile strong { font-weight: 800; }
 .plate-badge.muted { background: var(--fill); color: var(--label-2); }
 .plate-art {
   border-radius: 18px;
   border: 0;
-  background: linear-gradient(160deg, color-mix(in srgb, var(--accent) 86%, #fff), var(--accent));
-  box-shadow: 0 10px 24px color-mix(in srgb, var(--accent) 35%, transparent), inset 0 0 0 3px rgba(255, 255, 255, 0.35);
+  background: var(--plate);
+  box-shadow: inset 0 0 0 6px var(--plate), inset 0 0 0 9px var(--ink), 0 6px 0 var(--edge);
 }
-.plate-art b { color: #fff; }
-.plate-art small { color: rgba(255, 255, 255, 0.85); }
+.plate-art b { color: var(--accent); font-weight: 900; }
+.plate-art small { color: #6a6590; }
 .tl-icon.blue { background: var(--blue); }
 .game-ring .ring-fill { stroke: var(--accent); }
 .tag.blue, .tag.green { position: static; }
@@ -1785,3 +1801,126 @@ html.tab-map .toasts { bottom: calc(var(--dock-h) + var(--sum-h, 0px) + 10px); }
 .cell-label { flex: 1 0 auto; white-space: nowrap; }
 .cell-value { flex: 0 1 auto; min-width: 0; max-width: none; }
 .cell.static .cell-label, .toggle-cell .cell-label, .find-cell .cell-label { white-space: normal; flex: 1 1 auto; min-width: 0; }
+
+
+/* ========== Plate Pal design layer ==========
+   Matches the app icon: flat colors (no gradients), navy ink outlines, cream plates
+   and crisp offset "sticker" shadows. Pressed things sink into their shadow. */
+
+/* Header */
+.eyebrow { color: var(--coral); text-transform: uppercase; letter-spacing: 1.3px; font-size: 12px; font-weight: 800; }
+.eyebrow.live .live-dot { background: var(--sticker); box-shadow: none; }
+.circle-btn { color: var(--accent); }
+.circle-btn:active, .past-card:active, .act:active, .btn.secondary:active { transform: translateY(3px); box-shadow: 0 0 0 1.5px var(--line), 0 1px 0 var(--edge); }
+.act:active { box-shadow: none; }
+
+/* Progress card: teal like the icon, Plate Pal on the left. */
+.progress-card { color: var(--ink); overflow: visible; padding: 16px 16px 14px; }
+.pc-row { gap: 14px; }
+.pc-pal { width: 104px; flex-shrink: 0; transform: rotate(-6deg); transform-origin: 50% 60%; }
+.pc-pal .pal { width: 104px; height: auto; }
+.progress-card .pal-sh { fill: var(--teal-edge); }
+.progress-card.complete .pal-sh { fill: var(--sticker-edge); }
+.pc-pal.bounce { animation: palBounce 0.6s var(--spring); }
+@keyframes palBounce { 0% { transform: rotate(-6deg) scale(1); } 35% { transform: rotate(5deg) scale(1.12); } 100% { transform: rotate(-6deg) scale(1); } }
+.pc-text { padding-right: 0; }
+.pc-count { display: flex; align-items: baseline; gap: 6px; font-variant-numeric: tabular-nums; }
+.pc-count strong { font-size: 42px; line-height: 44px; font-weight: 900; letter-spacing: -1px; }
+.pc-count small { font-size: 16px; font-weight: 800; color: color-mix(in srgb, var(--ink) 72%, transparent); }
+.pc-big { margin-top: 2px; font-size: 18px; line-height: 22px; font-weight: 800; }
+.pc-bar { position: relative; height: 16px; margin: 16px 10px 0 2px; border-radius: 8px; background: var(--teal-edge); }
+.progress-card.complete .pc-bar { background: var(--sticker-edge); }
+.pc-bar i { position: absolute; left: 0; top: 0; bottom: 0; min-width: 16px; border-radius: 8px; background: var(--plate); transition: width 0.6s var(--ease); }
+.pc-bar .ms { position: absolute; top: 50%; width: 24px; height: 24px; margin: -12px 0 0 -12px; border-radius: 50%; display: grid; place-items: center; background: var(--teal-edge); color: rgba(255, 255, 255, 0.7); box-shadow: 0 0 0 3px var(--teal-hi); transition: background-color 0.3s, color 0.3s; }
+.pc-bar .ms svg { width: 13px; height: 13px; }
+.pc-bar .ms.hit { background: var(--yellow); color: var(--ink); }
+.progress-card.complete .pc-bar .ms { box-shadow: 0 0 0 3px var(--sticker); }
+.pc-sub { margin: 10px 2px 0; font-size: 14px; font-weight: 700; opacity: 1; color: color-mix(in srgb, var(--ink) 78%, transparent); }
+.pc-chips { margin-top: 12px; }
+.pc-chip { background: var(--plate); color: var(--ink); box-shadow: 0 2px 0 var(--teal-edge); }
+.progress-card.complete .pc-chip { box-shadow: 0 2px 0 var(--sticker-edge); }
+
+/* Segmented controls */
+.seg button.on, .segmented button.selected { background: var(--seg-selected); color: var(--label); box-shadow: 0 0 0 1.5px var(--line), 0 3px 0 var(--edge); }
+
+/* Plate tiles: little cream license plates; found ones take their region color and get a sticker. */
+.tile-grid { gap: 12px; padding-top: 6px; }
+.row-item[data-region="west"] { --c: #7c5cf0; }
+.row-item[data-region="midwest"] { --c: #1fa866; }
+.row-item[data-region="south"] { --c: #f47a32; }
+.row-item[data-region="northeast"] { --c: #2f7fe6; }
+.row-item[data-region="canada"] { --c: #f2455a; }
+.row { background: var(--plate); border-radius: 20px; overflow: visible; box-shadow: 0 0 0 1.5px rgba(38, 33, 92, 0.1), 0 4px 0 var(--edge); }
+.row::after { content: ""; position: absolute; inset: 5px; border: 2px solid rgba(38, 33, 92, 0.78); border-radius: 15px; pointer-events: none; }
+.row:active { transform: translateY(3px); box-shadow: 0 0 0 1.5px rgba(38, 33, 92, 0.1), 0 1px 0 var(--edge); }
+.tile-abbr { font-weight: 900; letter-spacing: 0; }
+.row-name { color: #6a6590; font-weight: 700; }
+.tag { top: 11px; right: 11px; }
+.found .row { box-shadow: 0 4px 0 color-mix(in srgb, var(--c) 62%, #000); }
+.found .row:active { box-shadow: 0 1px 0 color-mix(in srgb, var(--c) 62%, #000); }
+.found .row::after { border-color: rgba(255, 255, 255, 0.6); }
+.found .row-name { opacity: 1; }
+.row-sub { color: rgba(255, 255, 255, 0.92); }
+.check { top: -9px; right: -9px; width: 32px; height: 32px; border-radius: 50%; background: var(--sticker); color: #fff; border: 2.5px solid #fff; box-shadow: 0 3px 0 var(--sticker-edge); z-index: 2; }
+.check svg { width: 16px; height: 16px; }
+.found .check { transform: rotate(10deg); }
+.row-item.just-found .check { animation: stickerPop 0.5s var(--spring); }
+@keyframes stickerPop { 0% { transform: scale(0.3) rotate(-30deg); } 60% { transform: scale(1.25) rotate(14deg); } 100% { transform: rotate(10deg); } }
+.grid-day { color: var(--label); }
+
+/* Empty states feature Plate Pal. */
+.empty-note { display: flex; flex-direction: column; align-items: center; gap: 12px; padding: 22px 20px; }
+.empty-note .pal { width: 96px; height: auto; transform: rotate(-5deg); }
+.pal-sh { fill: var(--edge); }
+
+/* Dock: quick-add field and tab bar */
+.search-field { box-shadow: 0 0 0 2px var(--line), 0 4px 0 var(--edge); }
+.search-field:focus-within { box-shadow: 0 0 0 2.5px var(--accent), 0 4px 0 var(--edge); }
+.go-btn { color: var(--accent-ink); box-shadow: 0 3px 0 var(--accent-edge); }
+.go-btn:active { transform: translateY(2px); box-shadow: 0 1px 0 var(--accent-edge); }
+.suggestions { box-shadow: var(--shadow-pop); }
+.sug:active, .sug[aria-selected="true"] { background: var(--fill); }
+.sug-found { color: var(--sticker); }
+.tabbar { background: var(--cell); -webkit-backdrop-filter: none; backdrop-filter: none; box-shadow: 0 0 0 1.5px var(--line), 0 5px 0 var(--edge), 0 12px 26px rgba(38, 33, 92, 0.12); }
+.tab.on { --tab-cut: var(--accent); background: var(--accent); color: var(--accent-ink); box-shadow: 0 3px 0 var(--accent-edge); }
+
+/* Mini plates (suggestions, toasts, lists) */
+.plate-badge { border-radius: 10px; font-weight: 900; box-shadow: inset 0 0 0 2px rgba(255, 255, 255, 0.55), 0 2px 0 color-mix(in srgb, var(--c) 62%, #000); }
+.plate-badge.muted { box-shadow: none; }
+
+/* Trips + More */
+.bar { background: var(--fill-2); }
+.act { background: var(--fill); }
+.act .act-ic, .cell-icon, .tl-icon { box-shadow: inset 0 -3px 0 rgba(0, 0, 0, 0.16); }
+.trip-live { background: var(--plate); color: var(--ink); box-shadow: 0 2px 0 rgba(38, 33, 92, 0.25); }
+.trip-live i { background: var(--sticker); }
+.past-th { box-shadow: inset 0 -4px 0 rgba(0, 0, 0, 0.16); }
+.new-trip { border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+
+/* Buttons, pills, sheet and alerts sink into a hard shadow when pressed. */
+.btn.primary { color: var(--accent-ink); box-shadow: 0 4px 0 var(--accent-edge); }
+.btn.primary:active { transform: translateY(3px); box-shadow: 0 1px 0 var(--accent-edge); }
+.pill.primary { color: var(--accent-ink); }
+.sheet-done { background: var(--accent); color: var(--accent-ink); box-shadow: 0 3px 0 var(--accent-edge); }
+.sheet-done:active { opacity: 1; transform: translateY(2px); box-shadow: 0 1px 0 var(--accent-edge); }
+.alert { -webkit-backdrop-filter: none; backdrop-filter: none; box-shadow: var(--shadow-pop); }
+.alert-btn.preferred { color: var(--accent-ink); box-shadow: 0 3px 0 var(--accent-edge); }
+.alert-btn.destructive { background: var(--red); color: #fff; box-shadow: 0 3px 0 color-mix(in srgb, var(--red) 62%, #000); }
+.alert-btn:active { opacity: 1; transform: translateY(2px); box-shadow: none; }
+.toast { box-shadow: var(--shadow-pop); }
+.toast-icon.check { background: var(--sticker); box-shadow: 0 2px 0 var(--sticker-edge); }
+.toast-action { color: var(--accent); }
+
+/* Recap */
+.recap-hero { position: relative; color: var(--ink); padding-top: 18px; }
+.recap-hero .eyebrow { color: var(--ink); opacity: 0.75; }
+.recap-dates, .recap-ring span { color: color-mix(in srgb, var(--ink) 75%, transparent); }
+.recap-pal { width: 110px; height: auto; margin: 0 auto 8px; transform: rotate(-5deg); }
+.recap-hero .pal-sh { fill: var(--teal-edge); }
+.recap-ring .ring-track { stroke: var(--teal-edge); }
+.recap-ring .ring-fill { stroke: var(--plate); }
+.tile { box-shadow: var(--shadow-card); }
+
+/* The compact title bar floats over the page, so showing it never shifts the content. */
+.navbar { position: fixed; left: 0; right: 0; top: 0; }
+#app { padding-top: var(--safe-t); }

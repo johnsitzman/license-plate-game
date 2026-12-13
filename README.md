@@ -7,7 +7,7 @@ dependencies, no build step.
 | File | Purpose |
 | --- | --- |
 | `index.html` | App shell and iOS meta tags |
-| `styles.css` | Rounded, colorful iOS-style design (tab bar, plate tiles in region colors), light/dark mode, safe areas |
+| `styles.css` | The Plate Pal look from the app icon: flat colors, navy ink outlines, cream plates and crisp sticker shadows; light (cream) and dark (night navy) modes; safe areas |
 | `app.js` | All logic: plate data, name matching, storage, sharing, QR codes, location, maps, recap, UI |
 | `mapdata.js` | Built-in outline map: state/province outlines, lakes and ~1,000 cities, from Natural Earth (public domain). Used when the street map can't load. |
 | `maplibre-gl.mjs`, `maplibre-gl-worker.mjs`, `maplibre-gl.css` | MapLibre GL JS 6.22.0, the open-source library that draws the street map (BSD-3-Clause, see `maplibre-LICENSE.txt`) |
@@ -20,7 +20,7 @@ dependencies, no build step.
 ## Layout
 
 - **Tab bar:** Plates, Map, Trips, More. The quick-add field sits just above it, within thumb reach.
-- **Plates:** progress card, To Find / Found / All switch, and a grid of plate tiles colored by region (West, Midwest, South, Northeast, Canada). Tap a tile to find or un-find it; touch and hold a found tile for its details.
+- **Plates:** teal progress card with Plate Pal (the mascot, whose face changes as you find more plates) and milestone stars, To Find / Found / All switch, and a grid of plate tiles colored by region (West, Midwest, South, Northeast, Canada). Tap a tile to find or un-find it; touch and hold a found tile for its details.
 - **Map:** full-screen trip map with a summary card and Play Trip.
 - **Trips:** the current trip (recap, timeline, stats, share) and past trips.
 - **More:** sharing, While Driving options, settings, backups, and Reset Game.

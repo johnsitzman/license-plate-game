@@ -15,7 +15,7 @@
    * 1. CORE
    * ===================================================================== */
 
-  const APP_VERSION = '1.5.1';
+  const APP_VERSION = '1.6.0';
   const SCHEMA_VERSION = 2;
   const STORAGE_KEY = 'plateSpotter.state';
   const MILESTONES = [10, 25, 50];
@@ -151,6 +151,53 @@
   const REGION_LABEL = { west: 'West', midwest: 'Midwest', south: 'South', northeast: 'Northeast', canada: 'Canada' };
   const regionOf = (abbr) => REGION_OF[abbr] || 'south';
   /** A colored mini plate. */
+  // Plate Pal, the app's mascot (the license plate from the icon). Its face follows the game.
+  const PAL_INK = '#26215c';
+  function pal(mood, cls) {
+    const k = 'fill="none" stroke="' + PAL_INK + '" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"';
+    const eyes = (rx, ry, gx, gy) => '<ellipse cx="43" cy="37" rx="' + rx + '" ry="' + ry + '" fill="' + PAL_INK + '"/><ellipse cx="77" cy="37" rx="' + rx + '" ry="' + ry + '" fill="' + PAL_INK + '"/>' +
+      '<circle cx="' + (43 + gx) + '" cy="' + (37 + gy) + '" r="2.4" fill="#fff"/><circle cx="' + (77 + gx) + '" cy="' + (37 + gy) + '" r="2.4" fill="#fff"/>';
+    const cheeks = (y) => '<ellipse cx="29" cy="' + y + '" rx="6" ry="3.4" fill="#ff8fa3" opacity=".85"/><ellipse cx="91" cy="' + y + '" rx="6" ry="3.4" fill="#ff8fa3" opacity=".85"/>';
+    let face;
+    switch (mood) {
+      case 'happy':
+        face = '<path d="M37 39Q43 31 49 39" ' + k + '/><path d="M71 39Q77 31 83 39" ' + k + '/>' + cheeks(47) +
+          '<path d="M50 47H70Q69 59 60 59Q51 59 50 47Z" fill="' + PAL_INK + '" stroke="' + PAL_INK + '" stroke-width="2" stroke-linejoin="round"/>' +
+          '<path d="M54.5 55Q60 51 65.5 55Q64 58.6 60 58.7Q56 58.6 54.5 55Z" fill="#ff6b81"/>';
+        break;
+      case 'wow':
+        face = eyes(7.2, 9, 3, -3.6) + cheeks(49) + '<ellipse cx="60" cy="54" rx="4.6" ry="5.6" fill="' + PAL_INK + '"/>';
+        break;
+      case 'cool':
+        face = '<path d="M30 33H90" ' + k + '/><path d="M33 33H55Q55 46 44 46Q33 46 33 33Z" fill="' + PAL_INK + '"/><path d="M65 33H87Q87 46 76 46Q65 46 65 33Z" fill="' + PAL_INK + '"/>' +
+          '<path d="M37 35.5h5l-4 5.5zM69 35.5h5l-4 5.5z" fill="#fff" opacity=".55"/>' + cheeks(51) + '<path d="M51 53Q61 59 71 51" ' + k + '/>';
+        break;
+      case 'wink':
+        face = '<ellipse cx="43" cy="37" rx="6.5" ry="8" fill="' + PAL_INK + '"/><circle cx="45.2" cy="34" r="2.4" fill="#fff"/><path d="M71 39Q77 32 83 39" ' + k + '/>' + cheeks(47) +
+          '<path d="M50 48Q60 56 70 47" ' + k + '/><path d="M61 52.5Q61 59 65.5 58.6Q69 58 68 51Z" fill="#ff6b81" stroke="' + PAL_INK + '" stroke-width="1.6" stroke-linejoin="round"/>';
+        break;
+      case 'sleepy':
+        face = '<path d="M37 38Q43 43 49 38" ' + k + '/><path d="M71 38Q77 43 83 38" ' + k + '/>' + cheeks(47) + '<path d="M55 52Q60 55 65 52" ' + k + '/>';
+        break;
+      default:
+        face = eyes(6.5, 8, 2.2, -3) + cheeks(47) + '<path d="M51 48Q60 56 69 48" ' + k + '/>';
+    }
+    return '<svg class="pal' + (cls ? ' ' + cls : '') + '" viewBox="-3 -3 126 88" aria-hidden="true">' +
+      '<rect class="pal-sh" x="0" y="6" width="120" height="76" rx="15"/>' +
+      '<rect x="0" y="0" width="120" height="76" rx="15" fill="#fbf6ea"/>' +
+      '<rect x="4.5" y="4.5" width="111" height="67" rx="11" fill="none" stroke="' + PAL_INK + '" stroke-width="2.6"/>' +
+      '<rect x="46" y="10" width="28" height="4.4" rx="2.2" fill="#f2455a"/>' +
+      '<circle cx="14" cy="64" r="2.2" fill="#ddd3bd"/><circle cx="106" cy="64" r="2.2" fill="#ddd3bd"/>' + face + '</svg>';
+  }
+  // How Plate Pal feels about the current game.
+  function palMood(n, ended) {
+    if (n >= TOTAL) return 'cool';
+    if (ended) return 'sleepy';
+    if (n >= 50) return 'wow';
+    if (n >= 25) return 'happy';
+    if (n >= 10) return 'wink';
+    return 'smile';
+  }
   const badge = (abbr, cls, extra) => '<span class="plate-badge' + (cls ? ' ' + cls : '') + '" data-region="' + regionOf(abbr) + '"' + (extra || '') + '>' + abbr + '</span>';
 
   // Exact lookup table: compact form → set of abbreviations.
@@ -2668,11 +2715,12 @@
 
     const lookEmpty = $('lookingEmpty');
     lookEmpty.hidden = mainItems.length > 0;
-    lookEmpty.textContent = filtering ? 'No plates match “' + query.trim() + '”.' : 'You found every plate. What a trip!';
+    const lookHTML = filtering ? pal('wow') + '<span>No plates match “' + esc(query.trim()) + '”.</span>' : pal('cool') + '<span>You found every plate. What a trip!</span>';
+    if (lookEmpty.innerHTML !== lookHTML) lookEmpty.innerHTML = lookHTML;
     lookingList.hidden = mainItems.length === 0;
     const foundEmpty = $('foundEmpty');
     foundEmpty.hidden = foundRows.length > 0;
-    foundEmpty.textContent = 'Plates you find land here. Tap one on To Find, or type its name below.';
+    if (!foundEmpty.firstChild) foundEmpty.innerHTML = pal('smile') + '<span>Plates you find land here. Tap one on To Find, or type its name below.</span>';
     foundList.hidden = foundRows.length === 0;
     $('footerNote').hidden = filtering;
 
@@ -2763,9 +2811,9 @@
     $('progressCount').textContent = String(n);
     $('navSub').textContent = n + ' of ' + TOTAL;
     $('pcBig').textContent = n === TOTAL ? 'All 53 found!' : n === 0 ? 'Let’s find some plates!' : left + (left === 1 ? ' plate' : ' plates') + ' to go!';
-    $('progressPct').textContent = n === TOTAL ? 'Every state, DC, Ontario and Québec. Amazing!'
+    $('progressPct').textContent = n === TOTAL ? 'Every state, DC, Ontario and Québec!'
       : n === 0 ? 'Tap a plate below, or type its name.'
-        : pct + '% of the way there.' + (n >= 50 ? ' Almost done!' : n >= 25 ? ' Keep your eyes peeled.' : '');
+        : pct + '% there' + (n >= 50 ? ' · almost done!' : n >= 25 ? ' · eyes peeled!' : '');
     const chips = [];
     if (s.today) chips.push(CHIP.bolt + '<span>' + s.today + ' today</span>');
     if (s.latest) chips.push(CHIP.clock + '<span>' + esc(PLATE_BY_ABBR[s.latest.abbr].name) + ' · ' + esc(ago(s.latest.ts, now)) + '</span>');
@@ -2774,10 +2822,11 @@
     const html = chips.map((c) => '<span class="pc-chip">' + c + '</span>').join('');
     const chipEl = $('pcChips');
     if (chipEl.innerHTML !== html) chipEl.innerHTML = html;
-    const ring = $('progressRing');
-    const c = 2 * Math.PI * 44;
-    ring.style.strokeDasharray = c.toFixed(2);
-    ring.style.strokeDashoffset = (c * (1 - n / TOTAL)).toFixed(2);
+    $('pcBarFill').style.width = (n / TOTAL * 100).toFixed(2) + '%';
+    document.querySelectorAll('#pcBar .ms').forEach((m) => m.classList.toggle('hit', n >= +m.dataset.at));
+    const mood = palMood(n, !!g.endedAt);
+    const palEl = $('pcPal');
+    if (palEl.dataset.mood !== mood) { palEl.dataset.mood = mood; palEl.innerHTML = pal(mood); }
     const prog = $('progress');
     prog.setAttribute('aria-valuenow', String(n));
     prog.setAttribute('aria-valuetext', n + ' of ' + TOTAL + ' plates found');
@@ -2785,6 +2834,8 @@
     if (lastHeroCount != null && n > lastHeroCount && !reduceMotion()) {
       const num = $('progressCount');
       num.classList.remove('pc-pop'); void num.offsetWidth; num.classList.add('pc-pop');
+      const pe = $('pcPal');
+      pe.classList.remove('bounce'); void pe.offsetWidth; pe.classList.add('bounce');
     }
     lastHeroCount = n;
   }
@@ -3076,10 +3127,10 @@
       if (!m.dataset.media) m.dataset.media = m.getAttribute('media') || '';
       if (a === 'system') {
         m.setAttribute('media', m.dataset.media);
-        m.setAttribute('content', m.dataset.media.includes('dark') ? '#0c0b14' : '#f3f2f8');
+        m.setAttribute('content', m.dataset.media.includes('dark') ? '#141133' : '#f7f1e3');
       } else {
         m.removeAttribute('media');
-        m.setAttribute('content', a === 'dark' ? '#0c0b14' : '#f3f2f8');
+        m.setAttribute('content', a === 'dark' ? '#141133' : '#f7f1e3');
       }
     });
   }
@@ -4512,19 +4563,19 @@
       map.addLayer({ id: 'route-casing', type: 'line', source: 'route', layout: { 'line-cap': 'round', 'line-join': 'round' },
         paint: { 'line-color': dark ? '#001a33' : '#ffffff', 'line-width': ['interpolate', ['linear'], ['zoom'], 4, 5, 12, 10], 'line-opacity': 0.9 } }, labels);
       map.addLayer({ id: 'route-line', type: 'line', source: 'route', filter: ['!=', ['get', 'est'], true], layout: { 'line-cap': 'round', 'line-join': 'round' },
-        paint: { 'line-color': '#0a84ff', 'line-width': ['interpolate', ['linear'], ['zoom'], 4, 2.6, 12, 5.5] } }, labels);
+        paint: { 'line-color': '#12a594', 'line-width': ['interpolate', ['linear'], ['zoom'], 4, 2.6, 12, 5.5] } }, labels);
       map.addLayer({ id: 'route-est', type: 'line', source: 'route', filter: ['==', ['get', 'est'], true], layout: { 'line-cap': 'butt', 'line-join': 'round' },
-        paint: { 'line-color': '#0a84ff', 'line-width': ['interpolate', ['linear'], ['zoom'], 4, 2.6, 12, 5.5], 'line-dasharray': [1.6, 1.2] } }, labels);
+        paint: { 'line-color': '#12a594', 'line-width': ['interpolate', ['linear'], ['zoom'], 4, 2.6, 12, 5.5], 'line-dasharray': [1.6, 1.2] } }, labels);
       map.addLayer({ id: 'route-play', type: 'line', source: 'route-play', layout: { 'line-cap': 'round', 'line-join': 'round' },
         paint: { 'line-color': '#5ac8fa', 'line-width': ['interpolate', ['linear'], ['zoom'], 4, 4, 12, 8] } }, labels);
 
       map.addSource('stops', { type: 'geojson', data: stopsGeo() });
       map.addLayer({ id: 'stops', type: 'circle', source: 'stops', minzoom: 6,
-        paint: { 'circle-radius': 5.5, 'circle-color': ['match', ['get', 'kind'], 'overnight', '#5856d6', '#ff9500'], 'circle-stroke-color': '#fff', 'circle-stroke-width': 2 } });
+        paint: { 'circle-radius': 5.5, 'circle-color': ['match', ['get', 'kind'], 'overnight', '#7c5cf0', '#f47a32'], 'circle-stroke-color': '#fff', 'circle-stroke-width': 2 } });
 
       map.addSource('finds', { type: 'geojson', data: findsGeo(), cluster: true, clusterRadius: 38, clusterMaxZoom: 12 });
       map.addLayer({ id: 'finds-cluster', type: 'circle', source: 'finds', filter: ['has', 'point_count'],
-        paint: { 'circle-color': '#5856d6', 'circle-radius': ['step', ['get', 'point_count'], 17, 5, 20, 15, 24], 'circle-stroke-color': '#fff', 'circle-stroke-width': 2.5 } });
+        paint: { 'circle-color': '#26215c', 'circle-radius': ['step', ['get', 'point_count'], 17, 5, 20, 15, 24], 'circle-stroke-color': '#fff', 'circle-stroke-width': 2.5 } });
       map.addLayer({ id: 'finds-count', type: 'symbol', source: 'finds', filter: ['has', 'point_count'],
         layout: { 'text-field': ['get', 'point_count_abbreviated'], 'text-font': ['Noto Sans Regular'], 'text-size': 14, 'text-allow-overlap': true },
         paint: { 'text-color': '#ffffff' } });
@@ -4540,8 +4591,8 @@
     }
     function addPinImages() {
       PLATES.forEach((p) => {
-        if (!map.hasImage('pin-' + p.abbr)) map.addImage('pin-' + p.abbr, pinImage(p.abbr, '#ff3b30'), { pixelRatio: 2 });
-        if (!map.hasImage('pinsel-' + p.abbr)) map.addImage('pinsel-' + p.abbr, pinImage(p.abbr, '#007aff'), { pixelRatio: 2 });
+        if (!map.hasImage('pin-' + p.abbr)) map.addImage('pin-' + p.abbr, pinImage(p.abbr, '#f2455a'), { pixelRatio: 2 });
+        if (!map.hasImage('pinsel-' + p.abbr)) map.addImage('pinsel-' + p.abbr, pinImage(p.abbr, '#0e8f81'), { pixelRatio: 2 });
       });
     }
     // Missing sprite icons (rare): ignore quietly.
@@ -5567,7 +5618,7 @@
         const missing = SORTED_PLATES.filter((p) => !game.found[p.abbr]);
         const status = game.endedAt ? 'Finished ' + formatFoundTime(game.endedAt, now) : r.complete ? 'All 53 found!' : 'In progress';
         return '<div class="page-pad">' +
-          '<div class="recap-hero">' +
+          '<div class="recap-hero">' + pal(r.complete ? 'cool' : game.endedAt ? 'happy' : 'wink', 'recap-pal') +
             '<p class="eyebrow">' + esc(status) + '</p>' +
             '<h2>' + esc(game.name || 'Road Trip') + '</h2>' +
             '<p class="recap-dates">' + esc(fmtDateRange(r.startedAt, game.endedAt || (r.last && r.last.ts))) + '</p>' +
@@ -5611,9 +5662,7 @@
     cv.width = W; cv.height = H;
     const ctx = cv.getContext('2d');
     const font = (w, s) => w + ' ' + s + 'px -apple-system, BlinkMacSystemFont, "SF Pro Display", system-ui, sans-serif';
-    const grad = ctx.createLinearGradient(0, 0, W, H);
-    grad.addColorStop(0, '#0a84ff'); grad.addColorStop(1, '#5e5ce6');
-    ctx.fillStyle = grad; ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = '#0e8f81'; ctx.fillRect(0, 0, W, H);
     ctx.fillStyle = 'rgba(255,255,255,.8)';
     ctx.font = font(600, 34);
     ctx.fillText('THE LICENSE PLATE GAME', 72, 110);
@@ -5655,14 +5704,14 @@
     ctx.fillStyle = '#b5d3ee';
     Geo.lakePaths().forEach((d) => ctx.fill(new Path2D(d)));
     if (r.route.length > 1) {
-      ctx.strokeStyle = '#0a84ff'; ctx.lineWidth = 5 / k; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+      ctx.strokeStyle = '#12a594'; ctx.lineWidth = 5 / k; ctx.lineJoin = 'round'; ctx.lineCap = 'round';
       ctx.stroke(new Path2D(routePath(r.route)));
     }
     r.finds.forEach((f) => {
       if (!f.loc) return;
       const [x, y] = Geo.project(f.loc.lon, f.loc.lat);
       ctx.beginPath(); ctx.arc(x, y, 9 / k, 0, Math.PI * 2);
-      ctx.fillStyle = '#ff3b30'; ctx.fill();
+      ctx.fillStyle = '#f2455a'; ctx.fill();
       ctx.lineWidth = 3 / k; ctx.strokeStyle = '#fff'; ctx.stroke();
     });
     ctx.restore();
@@ -5884,7 +5933,7 @@
         const os = gameSummary(o, now);
         const [c1, c2] = PAST_COLORS[i % PAST_COLORS.length];
         return '<button type="button" class="past-card" data-action="game" data-id="' + o.id + '">' +
-          '<span class="past-th" style="background:linear-gradient(135deg,' + c1 + ',' + c2 + ')">' + os.found + '</span>' +
+          '<span class="past-th" style="background:' + c1 + '">' + os.found + '</span>' +
           '<span class="past-main"><b>' + esc(o.name || 'Untitled Trip') + '</b><small>' + esc(os.dates) + ' · ' + os.found + ' of ' + TOTAL + (os.status ? ' · ' + os.status : '') + '</small></span>' +
           '<span class="cell-chevron">' + ICON.chevronRight + '</span></button>';
       }).join('');
