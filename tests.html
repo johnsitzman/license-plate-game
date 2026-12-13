@@ -803,6 +803,106 @@
       eq(tl.days, []); eq(tl.analysis.topKmh, null);
     });
 
+    group('Live trips (merging between phones)');
+    const T0 = Date.UTC(2026, 5, 1, 15);
+    const lg = (o) => C.sanitizeGame(Object.assign({ id: 'live1' }, o));
+    const msgOf = (g, dev) => C.buildLiveMsg(g, dev || 'devB', 'Ellie', T0);
+    check('a find on another phone arrives, with its location and spotter', () => {
+      const b = lg({ found: { TX: T0 }, locs: { TX: { lat: 30.26721, lon: -97.74306 } }, notes: { TX: { by: 'Ellie' } } });
+      const r = C.mergeLive(lg({}), msgOf(b));
+      eq(r.game.found.TX, T0); eq(r.game.locs.TX.lat, 30.26721); eq(r.game.notes.TX.by, 'Ellie');
+      eq(r.changes.map((c) => c.abbr), ['TX']); eq(r.behind, false);
+    });
+    check('moving a plate back on one phone moves it back everywhere (newer change wins)', () => {
+      const a = lg({ found: { TX: T0 }, mt: { TX: T0 } });
+      const b = lg({ found: {}, mt: { TX: T0 + 5000 } });
+      const r = C.mergeLive(a, msgOf(b));
+      ok(!r.game.found.TX); eq(r.game.mt.TX, T0 + 5000); eq(r.changes[0].found, false);
+    });
+    check('an older "moved back" does not undo a newer find', () => {
+      const a = lg({ found: { TX: T0 + 9000 }, mt: { TX: T0 + 9000 } });
+      const r = C.mergeLive(a, msgOf(lg({ mt: { TX: T0 + 5000 } })));
+      eq(r.game.found.TX, T0 + 9000); eq(r.behind, true, 'sender is told it is behind');
+    });
+    check('a plate found on both phones keeps the earliest sighting', () => {
+      const a = lg({ found: { OH: T0 + 60000 }, mt: { OH: T0 + 60000 } });
+      const b = lg({ found: { OH: T0 }, mt: { OH: T0 }, locs: { OH: { lat: 40, lon: -83 } } });
+      const r = C.mergeLive(a, msgOf(b));
+      eq(r.game.found.OH, T0); eq(r.game.locs.OH.lat, 40);
+      const back = C.mergeLive(b, msgOf(a, 'devA'));
+      eq(back.game.found.OH, T0, 'the other phone agrees');
+    });
+    check('every phone ends up with the same trip, whatever order messages arrive in', () => {
+      const plates = ['TX', 'OH', 'CA', 'NY', 'FL', 'GA', 'ON', 'QC'];
+      let seed = 7;
+      const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647);
+      for (let round = 0; round < 25; round++) {
+        const phones = [lg({}), lg({}), lg({})];
+        const sent = [];
+        for (let step = 0; step < 14; step++) {
+          const i = Math.floor(rnd() * 3), a = plates[Math.floor(rnd() * plates.length)], t = T0 + step * 1000 + Math.floor(rnd() * 900);
+          const g = phones[i];
+          if (g.found[a]) { delete g.found[a]; } else g.found[a] = t;
+          g.mt[a] = t;
+          if (rnd() < 0.3) { g.name = 'Trip ' + step; g.nmt = t; }
+          sent.push(msgOf(g, 'dev' + i));
+        }
+        // Deliver every message to every phone in a random order, then everyone answers once.
+        for (const g0 of [0, 1, 2]) {
+          const order = sent.slice().sort(() => rnd() - 0.5);
+          for (const m of order) phones[g0] = C.mergeLive(phones[g0], m).game;
+        }
+        for (let k = 0; k < 2; k++) {
+          const msgs = phones.map((g, i) => msgOf(g, 'dev' + i));
+          phones.forEach((g, i) => { msgs.forEach((m) => { phones[i] = C.mergeLive(phones[i], m).game; }); });
+        }
+        const key = (g) => JSON.stringify([C.liveBodies(g), Object.keys(g.mt).sort().map((k) => [k, g.mt[k]])]);
+        eq(key(phones[1]), key(phones[0]), 'round ' + round);
+        eq(key(phones[2]), key(phones[0]), 'round ' + round);
+        const done = phones.map((g) => C.mergeLive(g, msgOf(phones[0], 'x')).behind);
+        eq(done, [false, false, false], 'no one keeps re-sending');
+      }
+    });
+    check('a local change is stamped so it can win over older ones', () => {
+      const g = lg({ found: { TX: T0 } });
+      const known = C.liveBodies(g);
+      g.found.OH = T0 + 10; delete g.found.TX; g.name = 'Road Trip';
+      ok(C.stampLiveChanges(g, known, T0 + 20));
+      eq(g.mt.OH, T0 + 20); ok(g.mt.TX >= T0 + 20); eq(g.nmt, T0 + 20);
+      ok(!C.stampLiveChanges(g, C.liveBodies(g), T0 + 30), 'nothing new');
+    });
+    check('names and finishing the trip sync too; ties settle the same way on both phones', () => {
+      const a = lg({ name: 'A' }), b = lg({ name: 'B' });
+      const ra = C.mergeLive(a, msgOf(b)).game, rb = C.mergeLive(b, msgOf(a, 'devA')).game;
+      eq(ra.name, rb.name);
+      const fin = C.mergeLive(lg({ startedAt: T0, found: { TX: T0 } }), msgOf(lg({ startedAt: T0, found: { TX: T0 }, endedAt: T0 + 5000, emt: T0 + 5000 })));
+      eq(fin.game.endedAt, T0 + 5000);
+    });
+    check('junk messages change nothing and never crash', () => {
+      const g = lg({ found: { TX: T0 } });
+      [null, {}, { v: 2, p: {} }, { v: 1, p: 'x' }, { v: 1, p: { TX: 'bad', ZZ: [T0, T0], OH: [-5, 'x'] }, n: 5 }].forEach((m) => {
+        const r = C.mergeLive(g, m);
+        eq(r.game.found.TX, T0);
+        ok(!r.game.found.ZZ && !r.game.found.OH);
+      });
+    });
+    check('live channel survives save/load and share links; bad ones are dropped', () => {
+      const sync = { topic: 'lpg-abcdefghijklmnopqrst', key: 'AAAAAAAAAAAAAAAAAAAAAA' };
+      eq(C.sanitizeGame({ sync }).sync, sync);
+      eq(C.sanitizeGame({ sync: { topic: 'evil/../x', key: 'k' } }).sync, null);
+      const link = '#game=' + C.encodeGame(lg({ found: { TX: T0 } })) + '&live=' + sync.topic + '.' + sync.key;
+      eq(C.parseGameLink(link).sync, sync);
+      eq(C.parseGameLink('#game=' + C.encodeGame(lg({}))).sync, null, 'ordinary links are not live');
+    });
+    check('importing: Replace with a non-live game leaves the live trip; Merge with a live one joins it', () => {
+      const sync = { topic: 'lpg-abcdefghijklmnopqrst', key: 'AAAAAAAAAAAAAAAAAAAAAA' };
+      const st = C.sanitizeState({ game: { id: 'g1', sync, found: { TX: T0 } } });
+      eq(C.applyImport(st, lg({ found: { OH: T0 } }), 'replace', T0).game.sync, null);
+      const st2 = C.sanitizeState({ game: { id: 'g1', found: { TX: T0 } } });
+      eq(C.applyImport(st2, Object.assign(lg({ found: { OH: T0 } }), { sync }), 'merge', T0).game.sync, sync);
+      eq(C.applyReset(st, T0).game.sync, null, 'reset leaves the live trip');
+    });
+
     const summary = document.getElementById('summary');
     summary.textContent = results.failed ? results.failed + ' failed, ' + results.passed + ' passed' : 'All ' + results.passed + ' tests passed';
     summary.className = results.failed ? 'fail' : 'pass';

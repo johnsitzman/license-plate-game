@@ -15,7 +15,7 @@
    * 1. CORE
    * ===================================================================== */
 
-  const APP_VERSION = '1.6.0';
+  const APP_VERSION = '1.7.0';
   const SCHEMA_VERSION = 2;
   const STORAGE_KEY = 'plateSpotter.state';
   const MILESTONES = [10, 25, 50];
@@ -371,7 +371,7 @@
   }
 
   function emptyGame() {
-    return { id: '', name: '', createdAt: null, startedAt: null, endedAt: null, found: {}, locs: {}, notes: {}, track: [], fills: {} };
+    return { id: '', name: '', createdAt: null, startedAt: null, endedAt: null, found: {}, locs: {}, notes: {}, track: [], fills: {}, sync: null, mt: {}, nmt: null, emt: null };
   }
 
   function defaultState() {
@@ -453,6 +453,15 @@
       }
     }
     if (out.endedAt && out.startedAt && out.endedAt < out.startedAt) out.endedAt = null;
+    // Live trips: the shared channel, and when each plate, the name and the finish were last changed.
+    if (g.sync && typeof g.sync === 'object' && LIVE_TOPIC_RE.test(g.sync.topic) && LIVE_KEY_RE.test(g.sync.key)) {
+      out.sync = { topic: g.sync.topic, key: g.sync.key };
+    }
+    if (g.mt && typeof g.mt === 'object') {
+      for (const [k, v] of Object.entries(g.mt)) { const a = String(k).toUpperCase(); if (PLATE_BY_ABBR[a] && isTs(v)) out.mt[a] = v; }
+    }
+    if (isTs(g.nmt)) out.nmt = g.nmt;
+    if (isTs(g.emt)) out.emt = g.emt;
     return out;
   }
 
@@ -476,6 +485,7 @@
     if (['mi', 'km'].includes(st.units)) d.settings.units = st.units;
     if (typeof st.roadFill === 'boolean') d.settings.roadFill = st.roadFill;
     if (typeof st.keepAwake === 'boolean') d.settings.keepAwake = st.keepAwake;
+    if (typeof st.liveName === 'string') d.settings.liveName = st.liveName.trim().slice(0, 30);
     const ui = s.ui || {};
     d.ui.foundCollapsed = !!ui.foundCollapsed;
     d.ui.locAsked = !!ui.locAsked;
@@ -582,6 +592,7 @@
     const next = clone(state);
     if (foundCount(state.game) > 0) next.restore = { game: clone(state.game), savedAt: now };
     next.game = Object.assign(emptyGame(), { id: state.game.id, name: state.game.name, createdAt: now });
+    // A reset is for this phone only: it leaves the live trip so other phones keep their progress.
     return next;
   }
 
@@ -620,6 +631,8 @@
     }
     // Keep filled-in roads from both (a gap that no longer exists is simply never used).
     out.fills = Object.assign({}, other.fills || {}, out.fills || {});
+    for (const [a, t] of Object.entries(other.mt)) if (!out.mt[a] || t > out.mt[a]) out.mt[a] = t;
+    if (!out.sync && other.sync) out.sync = other.sync;
     return out;
   }
 
@@ -629,6 +642,7 @@
     if (mode === 'merge') {
       next.game = mergeGames(state.game, incoming);
       next.game.id = state.game.id;
+      if (incoming.sync) next.game.sync = clone(incoming.sync);
     } else if (mode === 'new') {
       if (hasProgress(state.game)) next.games.unshift(clone(state.game));
       next.game = sanitizeGame(incoming);
@@ -639,6 +653,8 @@
       if (foundCount(state.game) > 0) next.restore = { game: clone(state.game), savedAt: now };
       next.game = sanitizeGame(incoming);
       next.game.id = state.game.id;
+      // A replaced game only stays live if the incoming one is live.
+      next.game.sync = incoming.sync ? clone(incoming.sync) : null;
     }
     return next;
   }
@@ -790,6 +806,8 @@
   // Format 2 adds where each plate was found, rounded to 0.01° (about 1 km).
   // Links without locations stay format 1 so older copies of the app can still read them.
   const LINK_FORMAT_LOC = 2;
+  const LIVE_TOPIC_RE = /^lpg-[A-Za-z0-9_-]{16,40}$/;
+  const LIVE_KEY_RE = /^[A-Za-z0-9_-]{22}$/;
 
   function encodeGame(game) {
     const g = sanitizeGame(game);
@@ -859,12 +877,145 @@
     return clean;
   }
 
-  /** Finds "game=…" in a URL, a hash, or any pasted text. Returns the game or null. */
+  /** Finds "game=…" in a URL, a hash, or any pasted text. Returns the game or null.
+   *  A live trip's link also carries "live=<channel>.<key>", which joins the game to that channel. */
   function parseGameLink(text) {
-    const m = /(?:^|[#&?\s])game=([A-Za-z0-9_-]+)/.exec(String(text || ''));
+    const str = String(text || '');
+    const m = /(?:^|[#&?\s])game=([A-Za-z0-9_-]+)/.exec(str);
     if (!m) return null;
-    try { return decodeGame(m[1]); } catch (e) { return null; }
+    let g;
+    try { g = decodeGame(m[1]); } catch (e) { return null; }
+    const lv = parseLiveParam(str);
+    if (lv) g.sync = lv;
+    return g;
   }
+  function parseLiveParam(text) {
+    const m = /(?:^|[#&?\s])live=(lpg-[A-Za-z0-9_-]+)\.([A-Za-z0-9_-]+)/.exec(String(text || ''));
+    return m && LIVE_TOPIC_RE.test(m[1]) && LIVE_KEY_RE.test(m[2]) ? { topic: m[1], key: m[2] } : null;
+  }
+  const liveParam = (sync) => (sync ? '&live=' + sync.topic + '.' + sync.key : '');
+
+  /* ---------- Live trips: the pure part (message format and merging) ----------
+   * Every phone keeps the whole trip. A message is a snapshot of the trip with, for each
+   * plate, when it was last changed (found, moved back, or its note edited). Merging keeps
+   * the newest change per plate, so every phone ends up with the same trip whatever order
+   * messages arrive in. A plate found on two phones keeps the earliest sighting. */
+  function liveBody(g, a) {
+    if (!g.found[a]) return '';
+    const l = g.locs[a], n = g.notes[a] || {};
+    return JSON.stringify([g.found[a], l ? round(l.lat, 5) : null, l ? round(l.lon, 5) : null, n.by || '', n.text || '']);
+  }
+  const liveMt = (g, a) => g.mt[a] || g.found[a] || 0;
+  /** Stamps plates (and the name and finish) whose content differs from `known` (a map from liveBodies). */
+  function stampLiveChanges(g, known, now) {
+    let changed = false;
+    for (const p of PLATES) {
+      if (liveBody(g, p.abbr) !== (known.p[p.abbr] || '')) { g.mt[p.abbr] = Math.max(now, liveMt(g, p.abbr) + 1); changed = true; }
+    }
+    if ((g.name || '') !== known.n) { g.nmt = now; changed = true; }
+    if ((g.endedAt || null) !== known.e) { g.emt = now; changed = true; }
+    return changed;
+  }
+  function liveBodies(g) {
+    const p = {};
+    PLATES.forEach((x) => { const b = liveBody(g, x.abbr); if (b) p[x.abbr] = b; });
+    return { p, n: g.name || '', e: g.endedAt || null };
+  }
+  function buildLiveMsg(g, dev, who, now) {
+    const p = {};
+    PLATES.forEach(({ abbr: a }) => {
+      const mt = liveMt(g, a);
+      if (!mt) return;
+      if (!g.found[a]) { p[a] = [0, mt]; return; }
+      const l = g.locs[a], n = g.notes[a] || {};
+      const r = [g.found[a], mt, l ? round(l.lat, 5) : null, l ? round(l.lon, 5) : null, n.by || '', n.text || ''];
+      while (r.length > 2 && (r[r.length - 1] === '' || r[r.length - 1] === null)) r.pop();
+      p[a] = r;
+    });
+    return { v: 1, d: dev, w: who || '', t: now, n: g.name || '', nm: g.nmt || 0, e: g.endedAt || 0, em: g.emt || 0, s: g.startedAt || 0, p };
+  }
+  /** Merges a received message into a game. Returns { game, changes, behind }:
+   *  changes lists plates this phone takes from the message; behind means the sender lacks something we have. */
+  function mergeLive(game, m) {
+    const g = sanitizeGame(game);
+    const changes = [];
+    let behind = false;
+    if (!m || m.v !== 1 || !m.p || typeof m.p !== 'object') return { game: g, changes, behind: false };
+    const setFrom = (a, r) => {
+      if (!r[0]) { delete g.found[a]; delete g.locs[a]; delete g.notes[a]; return; }
+      g.found[a] = r[0];
+      const l = isNum(r[2]) && isNum(r[3]) ? sanitizeLoc({ lat: r[2], lon: r[3] }) : null;
+      if (l) g.locs[a] = l; else delete g.locs[a];
+      const by = typeof r[4] === 'string' ? r[4].trim().slice(0, 30) : '', text = typeof r[5] === 'string' ? r[5].trim().slice(0, 300) : '';
+      if (by || text) g.notes[a] = Object.assign(by ? { by } : {}, text ? { text } : {}); else delete g.notes[a];
+    };
+    const remoteBody = (r) => (r[0] ? JSON.stringify([r[0], isNum(r[2]) ? round(r[2], 5) : null, isNum(r[3]) ? round(r[3], 5) : null, r[4] || '', r[5] || '']) : '');
+    for (const { abbr: a } of PLATES) {
+      const raw = m.p[a];
+      const r = Array.isArray(raw) && isNum(raw[1]) && (raw[0] === 0 || isTs(raw[0])) ? raw : null;
+      const L = liveMt(g, a);
+      if (!r) { if (L) behind = true; continue; }
+      const R = r[1];
+      const lf = !!g.found[a], rf = !!r[0];
+      const before = liveBody(g, a);
+      if (lf && rf) {
+        // Found on both: the earliest sighting wins; for the same sighting, the newest edit (or, on a tie, the larger body).
+        const rb = remoteBody(r);
+        if (r[0] < g.found[a] || (r[0] === g.found[a] && (R > L || (R === L && rb > before)))) setFrom(a, r);
+        g.mt[a] = Math.max(L, R);
+      } else if (R > L || (R === L && rf && !lf)) {
+        setFrom(a, r);
+        g.mt[a] = R;
+      } else if (L > R || lf !== rf) {
+        behind = true;
+        continue;
+      }
+      const after = liveBody(g, a);
+      if (after !== before) changes.push({ abbr: a, found: !!g.found[a], was: !!before, by: (g.notes[a] || {}).by || '' });
+      if (after !== remoteBody(r) || g.mt[a] !== R) behind = true;
+    }
+    const pick = (lv, lt, rv, rt, set) => {
+      if ((rt || 0) > (lt || 0) || ((rt || 0) === (lt || 0) && String(rv) > String(lv))) { set(rv, rt || null); return 0; }
+      return (lt || 0) > (rt || 0) || String(lv) !== String(rv) ? 1 : 0;
+    };
+    if (pick(g.name || '', g.nmt, typeof m.n === 'string' ? m.n.trim().slice(0, 60) : '', isTs(m.nm) ? m.nm : 0, (v, t) => { g.name = v; g.nmt = t; })) behind = true;
+    if (pick(g.endedAt || 0, g.emt, isTs(m.e) ? m.e : 0, isTs(m.em) ? m.em : 0, (v, t) => { g.endedAt = v || null; g.emt = t; })) behind = true;
+    if (isTs(m.s) && (!g.startedAt || m.s < g.startedAt)) g.startedAt = m.s;
+    else if (g.startedAt && g.startedAt !== m.s) behind = true;
+    return { game: sanitizeGame(g), changes, behind };
+  }
+
+  /** Live-trip encryption: AES-GCM with the key from the share link. The relay only ever sees ciphertext. */
+  const LiveCrypto = {
+    async key(k) { return crypto.subtle.importKey('raw', b64urlDecode(k), 'AES-GCM', false, ['encrypt', 'decrypt']); },
+    newKey() { return b64urlEncode(crypto.getRandomValues(new Uint8Array(16))); },
+    newTopic() { return 'lpg-' + b64urlEncode(crypto.getRandomValues(new Uint8Array(15))); },
+    async seal(k, obj) {
+      let data = new TextEncoder().encode(JSON.stringify(obj));
+      let flag = 0;
+      if (typeof CompressionStream !== 'undefined') {
+        data = new Uint8Array(await new Response(new Blob([data]).stream().pipeThrough(new CompressionStream('deflate-raw'))).arrayBuffer());
+        flag = 1;
+      }
+      const plain = new Uint8Array(data.length + 1);
+      plain[0] = flag; plain.set(data, 1);
+      const iv = crypto.getRandomValues(new Uint8Array(12));
+      const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await LiveCrypto.key(k), plain));
+      const out = new Uint8Array(12 + ct.length);
+      out.set(iv); out.set(ct, 12);
+      return 'L1.' + b64urlEncode(out);
+    },
+    async open(k, text) {
+      if (typeof text !== 'string' || !text.startsWith('L1.')) return null;
+      try {
+        const buf = b64urlDecode(text.slice(3));
+        const plain = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: buf.slice(0, 12) }, await LiveCrypto.key(k), buf.slice(12)));
+        let data = plain.slice(1);
+        if (plain[0] === 1) data = new Uint8Array(await new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer());
+        return JSON.parse(new TextDecoder().decode(data));
+      } catch (e) { return null; }
+    },
+  };
 
   /** Reads an exported backup file (or a pasted link). Throws on failure. Returns { game, games }. */
   function parseBackup(text) {
@@ -2195,6 +2346,7 @@
     defaultState, sanitizeGame, sanitizeState, migrateState, loadState, saveState,
     foundCount, markFound, markNotFound, applyReset, applyRestore, mergeGames, applyImport,
     encodeGame, decodeGame, parseGameLink, parseBackupText, makeBackup,
+    liveBody, liveBodies, stampLiveChanges, buildLiveMsg, mergeLive, LiveCrypto, parseLiveParam,
     computeStats, formatFoundTime, formatDuration,
     newId, sanitizeLoc, setFindLocation, basePoints, routePoints, findGaps, withFills, decodePolyline, simplifyLine, makeFill, allGames, gameById, newGame, switchGame, deleteGame, renameGame, finishGame, resumeGame,
     addGames, addTrackPoint, distanceKm, analyzeTrip, buildTimeline, parseBackup, describeFinds, computeRecap, routeDistanceKm, formatDistance, formatHourRange, Geo,
@@ -2246,6 +2398,7 @@
     moon: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19.5 14.5A7.5 7.5 0 019.5 4.5a7.5 7.5 0 1010 10z" fill="currentColor"/></svg>',
     cup: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 9h11v5a5 5 0 01-5 5h-1a5 5 0 01-5-5zM16 10h1.5a2.5 2.5 0 010 5H16M8 3.5c0 1.5 1.5 1.5 1.5 3M12 3.5c0 1.5 1.5 1.5 1.5 3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
     pin: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21s-6.5-6.2-6.5-11a6.5 6.5 0 0113 0c0 4.8-6.5 11-6.5 11z" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="10" r="2.3" fill="currentColor"/></svg>',
+    live: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="2.6" fill="currentColor"/><path d="M7.8 7.8a6 6 0 0 0 0 8.4M16.2 7.8a6 6 0 0 1 0 8.4M4.9 4.9a10 10 0 0 0 0 14.2M19.1 4.9a10 10 0 0 1 0 14.2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>',
     info: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 11v6M12 7.5v.5" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></svg>',
   };
 
@@ -2259,6 +2412,7 @@
   let query = '';
 
   function commit(opts) {
+    try { Live.beforeSave(); } catch (e) { /* set up later in the file */ }
     if (!saveState(storage, state) && !saveWarned) {
       saveWarned = true;
       toast({ text: "Couldn't save on this device. Check that Private Browsing is off.", duration: 6000 });
@@ -2486,6 +2640,9 @@
     function refresh() {
       const top = stack[stack.length - 1];
       if (!top || top.page.static) return;
+      // Never redraw under someone who's typing (a live update can arrive at any moment).
+      const ae = document.activeElement;
+      if (ae && top.el.contains(ae) && /^(INPUT|TEXTAREA)$/.test(ae.tagName)) return;
       const y = top.el.scrollTop;
       renderPage(top);
       top.el.scrollTop = y;
@@ -2803,7 +2960,9 @@
     const eb = $('heroEyebrow');
     const day = started ? Math.round((startOfDay(now) - startOfDay(started)) / 864e5) + 1 : 0;
     eb.classList.toggle('live', !!started && !g.endedAt);
-    $('eyebrowText').textContent = g.endedAt ? 'Trip finished' : !started ? 'Ready when you are' : 'Day ' + day + ' · On the road';
+    const liveOn = !!g.sync && Live.info().status === 'live';
+    $('eyebrowText').textContent = (g.endedAt ? 'Trip finished' : !started ? 'Ready when you are' : 'Day ' + day + ' · On the road') + (liveOn ? ' · Live' : '');
+    eb.classList.toggle('synced', liveOn);
 
     // Progress card.
     const left = TOTAL - n;
@@ -3184,7 +3343,7 @@
   /* ---------- Share, copy, export, import ---------- */
 
   const appUrl = () => location.origin + location.pathname;
-  const gameLink = () => appUrl() + '#game=' + encodeGame(state.game);
+  const gameLink = () => appUrl() + '#game=' + encodeGame(state.game) + liveParam(state.game.sync);
 
   async function copyText(text) {
     try {
@@ -3310,12 +3469,19 @@
 
   async function offerImport(incoming, source, link) {
     Sheet.close();
+    if (incoming.sync && state.game.sync && incoming.sync.topic === state.game.sync.topic) {
+      state = applyImport(state, incoming, 'merge', Date.now());
+      commit();
+      toast({ text: 'You’re already in this live trip.', icon: 'check', duration: 4000 });
+      return;
+    }
     const n = foundCount(incoming);
     const cur = foundCount(state.game);
     const what = source === 'backup' ? 'Import this backup?' : 'Import this game?';
     const label = incoming.name ? '“' + incoming.name + '”\n' : '';
     const handoff = source === 'link' && link && inSafariTab();
-    const note = handoff ? '\n\nThis opened in Safari. If you play from the Home Screen app, choose “Copy for Home Screen App” instead.' : '';
+    const note = (incoming.sync ? '\n\nIt’s a live trip: plates found on any phone show up on all of them.' : '') +
+      (handoff ? '\n\nThis opened in Safari. If you play from the Home Screen app, choose “Copy for Home Screen App” instead.' : '');
     const copyBtn = { label: 'Copy for Home Screen App', style: 'default', value: 'copy' };
     let mode = null;
     if (cur === 0) {
@@ -3355,29 +3521,30 @@
     requestPersist();
     const total = foundCount(state.game);
     toast({
-      text: (mode === 'merge' ? 'Merged. ' : mode === 'new' ? 'Added as a new game. ' : 'Imported. ') + total + ' of ' + TOTAL + ' found.', icon: 'check', duration: 6000,
+      text: (state.game.sync ? 'Joined the live trip. ' : mode === 'merge' ? 'Merged. ' : mode === 'new' ? 'Added as a new game. ' : 'Imported. ') + total + ' of ' + TOTAL + ' found.', icon: 'check', duration: 6000,
       action: { label: 'Undo', undo: true, fn: () => { restoreSnap(before); commit(); } },
     });
   }
 
   async function checkHashForGame() {
-    const m = /[#&]game=([A-Za-z0-9_-]+)/.exec(location.hash);
+    const hash = location.hash;
+    const m = /[#&]game=([A-Za-z0-9_-]+)/.exec(hash);
     if (!m) return;
     // Strip the hash right away so a refresh never re-triggers the prompt.
     history.replaceState(null, '', location.pathname + location.search);
     let game;
-    try { game = decodeGame(m[1]); } catch (e) {
+    try { game = decodeGame(m[1]); const lv = parseLiveParam(hash); if (lv) game.sync = lv; } catch (e) {
       await showAlert({ title: "This game link didn't work", message: 'It may have been cut off when it was copied. Ask for the link again.', buttons: [{ label: 'OK', style: 'cancel' }] });
       return;
     }
-    offerImport(game, 'link', location.origin + location.pathname + '#game=' + m[1]);
+    offerImport(game, 'link', location.origin + location.pathname + '#game=' + m[1] + liveParam(game.sync));
   }
 
   /* ---------- Reset and restore ---------- */
 
   async function resetFlow() {
     const a = await showAlert({
-      title: 'Reset game?', message: 'This will clear all found plates.',
+      title: 'Reset game?', message: state.game.sync ? 'This will clear all found plates on this phone and leave the live trip. Other phones keep theirs.' : 'This will clear all found plates.',
       buttons: [{ label: 'Cancel', style: 'cancel', value: false }, { label: 'Reset', style: 'destructive', value: true }],
     });
     if (!a.value) { Sheet.close(); return false; }
@@ -3586,6 +3753,7 @@
   const sharePage = {
     title: 'Share Game',
     render() {
+      Live.ensureOn();
       const link = gameLink();
       let qr = '';
       try { qr = QR.toSvg(link); } catch (e) { qr = '<p class="group-footer">This game is too large for a QR code. Use Share Link instead.</p>'; }
@@ -3600,6 +3768,7 @@
           '<button type="button" class="btn primary" data-action="share">' + ICON.share + 'Share Link</button>' +
           '<button type="button" class="btn secondary" data-action="copy">' + ICON.link + 'Copy Link</button>' +
         '</div>' +
+        '<div class="live-note">' + ICON.live + '<span><strong>This is a live trip.</strong> Everyone who joins with this code or link sees plates found on any phone within a few seconds.</span></div>' +
         '<p class="group-footer"><strong>Passenger has the app?</strong> They open The License Plate Game from their Home Screen, tap the scan button at the top of the Plates screen, and point it at this code.</p>' +
         '<p class="group-footer"><strong>Sending a link instead?</strong> They copy the link from Messages, open the app, and tap More › Paste Game Link. Tapping the link itself opens Safari, which keeps a separate game.</p>' +
         '</div>';
@@ -3618,6 +3787,7 @@
   function saveQuiet() {
     clearTimeout(saveTimer);
     saveTimer = null;
+    try { Live.beforeSave(); } catch (e) { /* set up later in the file */ }
     saveState(storage, state);
   }
   function saveSoon() {
@@ -5955,6 +6125,9 @@
         '</div>' +
         group(
           cell({ action: 'name', icon: 'pencil', color: 'var(--orange)', label: 'Trip Name', value: g.name || 'None', chevron: true }) +
+          (g.sync
+            ? cell({ action: 'live', icon: 'live', color: 'var(--green)', label: 'Live Trip', value: Live.shortStatus(), chevron: true, cls: 'live-cell live-' + Live.info().status })
+            : cell({ action: 'goLive', icon: 'live', color: 'var(--gray)', label: 'Make This Trip Live', value: 'Off', chevron: true })) +
           (g.endedAt
             ? cell({ action: 'resume', icon: 'restore', color: 'var(--indigo)', label: 'Resume Trip' })
             : cell({ action: 'finish', icon: 'flag', color: 'var(--indigo)', label: 'Finish Trip' })),
@@ -5966,6 +6139,8 @@
     actions: {
       openMap: () => Tabs.show('map'),
       recap: () => Sheet.push(recapPage(state.game.id)),
+      live: () => Sheet.push(livePage),
+      goLive: () => Sheet.push(livePage),
       timeline: () => Sheet.push(timelinePage(state.game.id)),
       stats: () => Sheet.push(statsPage),
       shareGame: () => Sheet.push(sharePage),
@@ -5981,6 +6156,241 @@
   };
 
   /* ---------- Tabs: Plates, Map, Trips, More ---------- */
+
+  /* ---------- Live trips: real-time sync between phones ----------
+   * Phones can't reach each other directly, so changes travel through ntfy.sh, a free
+   * public relay that needs no account. Every message is encrypted on the phone with a
+   * key that only exists in the share link (and QR code), so the relay sees scrambled
+   * data. The relay keeps messages for 12 hours, so a phone that was closed catches up
+   * when it opens; each phone also re-sends its whole trip now and then.
+   * iPhone web apps can't run in the background, so a phone syncs while the app is open. */
+  const Live = (function () {
+    const RELAY = (() => { try { return localStorage.getItem('plateSpotter.relay') || 'https://ntfy.sh'; } catch (e) { return 'https://ntfy.sh'; } })();
+    const META_KEY = 'plateSpotter.live';
+    let meta = {};
+    try { meta = JSON.parse(localStorage.getItem(META_KEY) || '{}') || {}; } catch (e) { meta = {}; }
+    if (typeof meta.dev !== 'string' || meta.dev.length < 8) meta.dev = b64urlEncode(crypto.getRandomValues(new Uint8Array(9)));
+    meta.last = meta.last || {}; meta.sent = meta.sent || {}; meta.peers = meta.peers || {};
+    let metaTimer = null;
+    const saveMeta = () => { clearTimeout(metaTimer); metaTimer = setTimeout(() => { try { localStorage.setItem(META_KEY, JSON.stringify(meta)); } catch (e) { /* ignore */ } }, 300); };
+    saveMeta();
+
+    let es = null, topic = null, known = null, knownId = null;
+    let status = 'off', retry = 0, retryTimer = null, pubTimer = null, sending = false, pending = false, lastRecv = 0;
+    let news = [], newsTimer = null;
+    const on = () => !!state.game.sync;
+
+    function remember() { known = liveBodies(state.game); knownId = state.game.id; }
+    const sortedJson = (o) => JSON.stringify(Object.keys(o || {}).sort().map((k) => [k, o[k]]));
+    function setStatus(st) {
+      if (st === status) return;
+      status = st;
+      try { renderHeader(foundCount(state.game)); Tabs.refresh(); Sheet.refresh(); } catch (e) { /* not ready */ }
+    }
+    /** Called before every save: stamps what this phone changed and queues a send. */
+    function beforeSave() {
+      if (!on()) { if (topic) stop(); return; }
+      if (knownId !== state.game.id || !known) remember();
+      else if (stampLiveChanges(state.game, known, Date.now())) { remember(); queue(500); }
+      if (state.game.sync.topic !== topic) start();
+    }
+    function start() {
+      stop();
+      topic = state.game.sync.topic;
+      remember();
+      connect();
+    }
+    function stop() {
+      clearTimeout(retryTimer); clearTimeout(pubTimer);
+      if (es) { es.close(); es = null; }
+      topic = null; pending = false;
+      setStatus('off');
+    }
+    function connect() {
+      clearTimeout(retryTimer);
+      if (es) { es.close(); es = null; }
+      if (!on() || !topic || document.visibilityState === 'hidden') return;
+      if (navigator.onLine === false) { setStatus('offline'); return; }
+      setStatus('connecting');
+      const since = meta.last[topic] || '12h';
+      let src;
+      try { src = new EventSource(RELAY + '/' + topic + '/sse?since=' + encodeURIComponent(since)); } catch (e) { setStatus('offline'); return; }
+      es = src;
+      src.onopen = () => {
+        if (es !== src) return;
+        retry = 0;
+        setStatus('live');
+        // Say hello with the whole trip now and then, so a phone that opens later can catch up.
+        if (pending || Date.now() - (meta.sent[topic] || 0) > 20 * 60000) queue(700);
+      };
+      src.onmessage = (e) => { if (es === src) onRelay(e.data); };
+      src.onerror = () => {
+        if (es !== src) return;
+        src.close(); es = null;
+        setStatus(navigator.onLine === false ? 'offline' : 'connecting');
+        retry++;
+        retryTimer = setTimeout(connect, Math.min(60000, 1500 * 2 ** Math.min(retry, 6)));
+      };
+    }
+    async function onRelay(data) {
+      let j;
+      try { j = JSON.parse(data); } catch (e) { return; }
+      if (!j || j.event !== 'message' || typeof j.message !== 'string') return;
+      const t = topic;
+      if (!t || (j.topic && j.topic !== t) || !state.game.sync) return;
+      if (j.id) { meta.last[t] = j.id; saveMeta(); }
+      const msg = await LiveCrypto.open(state.game.sync.key, j.message);
+      if (!msg || msg.d === meta.dev || !state.game.sync || state.game.sync.topic !== t) return;
+      lastRecv = Date.now();
+      const peers = meta.peers[t] || (meta.peers[t] = {});
+      peers[String(msg.d).slice(0, 20)] = { w: typeof msg.w === 'string' ? msg.w.slice(0, 30) : '', t: lastRecv };
+      saveMeta();
+      const before = state.game;
+      const r = mergeLive(before, msg);
+      const differs = JSON.stringify(liveBodies(r.game)) !== JSON.stringify(liveBodies(before)) || r.game.startedAt !== before.startedAt ||
+        sortedJson(r.game.mt) !== sortedJson(before.mt) || r.game.nmt !== before.nmt || r.game.emt !== before.emt;
+      if (differs) {
+        const prevCount = foundCount(before);
+        state.game = r.game;
+        remember();
+        commit({ animate: true });
+        if (r.changes.length) announce(r.changes, msg.w);
+        try { celebrateProgress(prevCount, foundCount(state.game)); } catch (e) { /* ignore */ }
+      } else {
+        try { Tabs.refresh(); Sheet.refresh(); } catch (e) { /* ignore */ }
+      }
+      if (r.behind) queue(600 + Math.random() * 1400);
+    }
+    // Several messages can arrive at once (catching up); tell the player once.
+    function announce(changes, who) {
+      news = news.concat(changes.map((c) => Object.assign({ who }, c)));
+      clearTimeout(newsTimer);
+      newsTimer = setTimeout(() => {
+        const finds = news.filter((c) => c.found && !c.was), back = news.filter((c) => !c.found);
+        news = [];
+        if (finds.length === 1 && !back.length) {
+          const c = finds[0], name = c.by || c.who;
+          toast({ text: (name ? name + ' found ' : 'Found on another phone: ') + PLATE_BY_ABBR[c.abbr].name + '!', badge: c.abbr, duration: 4000 });
+        } else if (finds.length || back.length) {
+          const parts = [];
+          if (finds.length) parts.push(finds.length + ' new plate' + (finds.length === 1 ? '' : 's'));
+          if (back.length) parts.push(back.length === 1 ? PLATE_BY_ABBR[back[0].abbr].name + ' moved back' : back.length + ' moved back');
+          toast({ text: parts.join(', ') + ' from ' + (finds[0] && finds[0].who || (back[0] && back[0].who) || 'another phone'), icon: 'check', duration: 4000 });
+        }
+      }, 900);
+    }
+    function queue(delay) {
+      pending = true;
+      clearTimeout(pubTimer);
+      pubTimer = setTimeout(send, delay == null ? 500 : delay);
+    }
+    async function send() {
+      if (!on() || !topic) return;
+      if (sending) { queue(800); return; }
+      if (navigator.onLine === false) { setStatus('offline'); return; }
+      sending = true;
+      const t = topic, key = state.game.sync.key;
+      try {
+        let msg = buildLiveMsg(state.game, meta.dev, state.settings.liveName || '', Date.now());
+        let body = await LiveCrypto.seal(key, msg);
+        // The relay takes up to 4 KB per message; drop notes, then locations, if a trip ever gets that big.
+        if (body.length > 3900) { for (const a in msg.p) msg.p[a] = msg.p[a].slice(0, 5); body = await LiveCrypto.seal(key, msg); }
+        if (body.length > 3900) { for (const a in msg.p) msg.p[a] = msg.p[a].slice(0, 2); body = await LiveCrypto.seal(key, msg); }
+        const res = await fetch(RELAY + '/' + t + '?firebase=no', { method: 'POST', body, keepalive: true });
+        if (res.status === 429) { setStatus('limited'); queue(5 * 60000); return; }
+        if (!res.ok) throw new Error('relay ' + res.status);
+        if (topic === t) { pending = false; meta.sent[t] = Date.now(); saveMeta(); if (status === 'limited') setStatus(es ? 'live' : 'connecting'); }
+        try { Tabs.refresh(); Sheet.refresh(); } catch (e) { /* ignore */ }
+      } catch (e) {
+        queue(15000);
+      } finally {
+        sending = false;
+      }
+    }
+
+    document.addEventListener('visibilitychange', () => {
+      if (!topic) return;
+      if (document.visibilityState === 'visible') { connect(); if (pending) queue(300); }
+      else { if (es) { es.close(); es = null; } clearTimeout(retryTimer); if (pending) { clearTimeout(pubTimer); send(); } }
+    });
+    root.addEventListener('online', () => { if (topic) { connect(); if (pending) queue(300); } });
+    root.addEventListener('offline', () => { if (!topic) return; if (es) { es.close(); es = null; } clearTimeout(retryTimer); setStatus('offline'); });
+
+    function info() {
+      const peers = topic && meta.peers[topic] ? Object.values(meta.peers[topic]).filter((p) => Date.now() - p.t < 6 * 3600e3) : [];
+      return { on: on(), status, pending, lastRecv, lastSent: topic ? meta.sent[topic] || 0 : 0, peers };
+    }
+    function shortStatus() {
+      const i = info();
+      if (!i.on) return 'Off';
+      if (i.status === 'live') return i.pending ? 'Sending…' : 'On';
+      if (i.status === 'connecting') return 'Connecting…';
+      if (i.status === 'limited') return 'Paused';
+      return 'Waiting for signal';
+    }
+    return {
+      beforeSave, info, shortStatus, connect,
+      boot() { if (on()) start(); },
+      /** Makes the current trip live (a new private channel) if it isn't yet. */
+      ensureOn() { if (!state.game.sync) { state.game.sync = { topic: LiveCrypto.newTopic(), key: LiveCrypto.newKey() }; commit(); } },
+      leave() { state.game.sync = null; commit(); },
+      sendNow() { queue(0); },
+      relay: RELAY,
+    };
+  })();
+
+  const livePage = {
+    title: 'Live Trip',
+    render() {
+      const g = state.game, i = Live.info();
+      if (!g.sync) {
+        return '<div class="page-pad">' +
+          '<div class="live-hero">' + pal('wow') + '<h2>Play together, live</h2><p>Make this trip live, then share it. Plates found on any phone show up on everyone’s phone within a few seconds.</p></div>' +
+          '<div class="btn-stack"><button type="button" class="btn primary" data-action="enable">' + ICON.live + 'Make Live and Share</button></div>' +
+          '<p class="group-footer">Changes are encrypted on your phone before they’re sent, using a key that’s only in your share link. They travel through ntfy.sh, a free relay, which can’t read them.</p>' +
+          '</div>';
+      }
+      const label = { live: 'Connected', connecting: 'Connecting…', offline: 'Waiting for signal', limited: 'Paused by the relay (too many updates). Trying again soon.', off: 'Off' }[i.status] || '';
+      const when = (t) => (t ? ago(t, Date.now()) : 'not yet');
+      const names = i.peers.map((p) => p.w).filter(Boolean);
+      const others = i.peers.length;
+      return '<div class="page-pad">' +
+        '<div class="live-hero live-' + i.status + '">' + pal(i.status === 'live' ? 'happy' : 'sleepy') +
+          '<h2>' + (i.status === 'live' ? 'This trip is live' : 'Live trip') + '</h2>' +
+          '<p><span class="live-pill"><i></i>' + esc(label) + '</span></p></div>' +
+        group(
+          '<div class="cell static"><span class="cell-label">Other phones</span><span class="cell-value">' + (others ? others + (names.length ? ' · ' + esc(names.join(', ')) : '') : 'None yet') + '</span></div>' +
+          '<div class="cell static"><span class="cell-label">Last update received</span><span class="cell-value">' + esc(when(i.lastRecv)) + '</span></div>' +
+          '<div class="cell static"><span class="cell-label">Last sent</span><span class="cell-value">' + esc(i.pending ? 'Waiting to send' : when(i.lastSent)) + '</span></div>') +
+        '<h3 class="group-header">Your Name</h3>' +
+        '<div class="cell-group pad"><input class="field" id="liveName" type="text" maxlength="30" placeholder="So others see “Ellie found Texas!”" autocapitalize="words" autocomplete="off" autocorrect="off" enterkeyhint="done" value="' + esc(state.settings.liveName || '') + '"></div>' +
+        '<div class="btn-stack"><button type="button" class="btn primary" data-action="invite">' + ICON.qr + 'Invite Someone to This Trip</button></div>' +
+        '<p class="group-footer">Phones sync while the app is open. A phone that was closed catches up within a few seconds of opening it, as long as it was closed for less than about 12 hours (or another phone in the trip is open).</p>' +
+        group(cell({ action: 'leave', label: 'Stop Live Sync on This Phone', cls: 'destructive centered' }), null, 'This phone keeps its plates but stops sending and receiving. Other phones aren’t affected.') +
+        '</div>';
+    },
+    mounted(el) {
+      const input = el.querySelector('#liveName');
+      if (!input) return;
+      input.addEventListener('input', () => { state.settings.liveName = input.value.trim().slice(0, 30); saveQuiet(); });
+      input.addEventListener('change', () => Live.sendNow());
+      input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); input.blur(); } });
+    },
+    actions: {
+      enable: () => { Live.ensureOn(); Sheet.push(sharePage); },
+      invite: () => Sheet.push(sharePage),
+      leave: async () => {
+        const r = await showAlert({
+          title: 'Stop live sync?', message: 'This phone keeps its plates but stops getting updates from the others. To rejoin, scan the trip’s code again.',
+          buttons: [{ label: 'Cancel', style: 'cancel', value: false }, { label: 'Stop Live Sync', style: 'destructive', value: true }],
+        });
+        if (!r.value) return;
+        Live.leave();
+        Sheet.pop ? Sheet.pop() : Sheet.close();
+        toast({ text: 'Live sync is off on this phone.', duration: 4000 });
+      },
+    },
+  };
 
   const Tabs = (function () {
     const views = { plates: $('platesView'), trips: $('tripsView'), more: $('moreView') };
@@ -6265,6 +6675,7 @@
   Loc.boot();
   Awake.sync();
   GapFill.soon(4000);
+  Live.boot();
   setupServiceWorker();
   if (loaded.status === 'recovered') {
     toast({ text: 'Saved data was damaged, so a fresh game was started. The old data was kept aside.', duration: 7000 });
@@ -6283,7 +6694,7 @@
 
   // Hooks used by the automated browser tests.
   root.PlateApp = {
-    getState: () => clone(state), resetFlow, Sheet, Scanner, MapView, SvgMap, GLMap, Offline, Loc,
+    getState: () => clone(state), resetFlow, Sheet, Scanner, MapView, SvgMap, GLMap, Offline, Loc, Live,
     setState: (s) => { state = sanitizeState(s); commit(); },
   };
 })(typeof window !== 'undefined' ? window : globalThis);

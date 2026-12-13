@@ -44,3 +44,12 @@ is upgraded instead of wiped.
 - **Offline Maps** follows OpenFreeMap's terms: each download is at most 3,000 tiles and 50 MB, at most 4 requests at a time, and each part is started by a tap. Browsers don't let a web page set its own User-Agent, so requests identify the app by its address (Origin/Referer) instead.
 - **Road gap fill:** while the app is closed nothing is recorded, so gaps are filled with the driving route between the two ends, from the [OSRM server run by FOSSGIS e.V.](https://routing.openstreetmap.de/about.html) (free for light, non-commercial use; at most 1 request per second, which the app enforces). Data © OpenStreetMap contributors (ODbL). Their terms ask for a contact email on the site: johnsitzman@gmail.com. The server address is the `ROUTE_SERVER` constant in app.js.
 - **Keep Screen On** uses the Screen Wake Lock API. iPhone web apps can't use location in the background, so this keeps the route recording in a mounted, plugged-in phone.
+
+## Live trips
+
+- Sharing a trip (Share Game, or Trips › Make This Trip Live) gives it a private channel. The link and QR code carry `&live=<topic>.<key>`; anyone who imports or merges it joins, and every find, un-find, rename or finish reaches the other phones within about a second.
+- **Relay:** [ntfy.sh](https://ntfy.sh) (free, no account). Messages are posted with `?firebase=no` and read back over a live stream (`/sse?since=`). The relay address can be overridden with `localStorage['plateSpotter.relay']`.
+- **Encryption:** each message is AES-GCM sealed with a 128-bit key that only exists in the share link. ntfy sees the channel name, IP addresses and message times, never plates, names or places. Messages stay on ntfy for 12 hours.
+- **Merging:** each plate keeps the time of its last change; the newest change wins, and if two phones both found a plate the earliest sighting is kept. Phones that missed something reply with their full trip, so everyone converges.
+- **Limits:** iPhone web apps only sync while open. A phone that was closed catches up when reopened (from the 12-hour cache, or from any other phone that's open). ntfy.sh allows about 250 messages a day per network; on a 429 the app waits 5 minutes. The GPS route isn't synced, only finds and their locations.
+- Reset or Stop Live Sync affects only that phone.
