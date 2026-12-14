@@ -1926,9 +1926,15 @@ html.tab-map .toasts { bottom: calc(var(--dock-h) + var(--sum-h, 0px) + 10px); }
 #app { padding-top: var(--safe-t); }
 
 /* ---------- Live trips ---------- */
-.eyebrow.synced .live-dot { background: var(--sticker); animation: livePulse 2s ease-in-out infinite; }
-@keyframes livePulse { 0%, 100% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--sticker) 55%, transparent); } 50% { box-shadow: 0 0 0 5px transparent; } }
-@media (prefers-reduced-motion: reduce) { .eyebrow.synced .live-dot { animation: none; } }
+/* The pulse is a separate ring that only scales and fades, so the header text is never redrawn
+   (iPhone draws constantly repainted text at low resolution, which looks blurry). */
+.eyebrow.synced .live-dot { background: var(--sticker); position: relative; }
+.eyebrow.synced .live-dot::after {
+  content: ''; position: absolute; inset: 0; border-radius: 50%; background: var(--sticker);
+  opacity: 0; animation: livePulse 2s ease-out infinite; pointer-events: none;
+}
+@keyframes livePulse { 0% { transform: scale(1); opacity: .55; } 70%, 100% { transform: scale(2.4); opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { .eyebrow.synced .live-dot::after { animation: none; } }
 .live-cell .cell-value { color: var(--label-2); font-weight: 700; }
 .live-cell.live-live .cell-value { color: var(--sticker); }
 .live-note { display: flex; gap: 12px; align-items: flex-start; margin: 16px 16px 0; padding: 14px 16px; border-radius: 20px; background: color-mix(in srgb, var(--sticker) 12%, var(--cell)); box-shadow: 0 0 0 1.5px color-mix(in srgb, var(--sticker) 35%, transparent); font-size: 14px; line-height: 19px; font-weight: 600; }
