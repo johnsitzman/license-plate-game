@@ -15,7 +15,7 @@
    * 1. CORE
    * ===================================================================== */
 
-  const APP_VERSION = '1.7.1';
+  const APP_VERSION = '1.7.3';
   const SCHEMA_VERSION = 2;
   const STORAGE_KEY = 'plateSpotter.state';
   const MILESTONES = [10, 25, 50];
@@ -380,7 +380,7 @@
       game: emptyGame(),
       games: [],
       settings: { appearance: 'system', foundSort: 'alpha', location: true, track: true, units: 'mi', roadFill: true, keepAwake: false },
-      ui: { foundCollapsed: false, locAsked: false, locGranted: false, awakeTold: false, view: 'todo' },
+      ui: { foundCollapsed: false, locAsked: false, locGranted: false, awakeTold: false, nameAsked: false, view: 'todo' },
       restore: null,
     };
   }
@@ -491,6 +491,7 @@
     d.ui.locAsked = !!ui.locAsked;
     d.ui.locGranted = !!ui.locGranted;
     d.ui.awakeTold = !!ui.awakeTold;
+    d.ui.nameAsked = !!ui.nameAsked;
     if (['todo', 'found', 'all'].includes(ui.view)) d.ui.view = ui.view;
     if (s.restore && typeof s.restore === 'object' && s.restore.game) {
       d.restore = { game: sanitizeGame(s.restore.game), savedAt: isTs(s.restore.savedAt) ? s.restore.savedAt : Date.now() };
@@ -3020,6 +3021,23 @@
   // A tile that leaves the view it's in gets a little "pop" ghost instead of just vanishing.
   const leavesView = (abbr, nowFound) => !query && ((view() === 'todo' && nowFound) || (view() === 'found' && !nowFound));
 
+  const myName = () => (state.settings.liveName || '').trim();
+
+  /** Asks once for this phone's name, so finds (and live updates) say who spotted them. */
+  async function askNameOnce(reason) {
+    if (myName() || state.ui.nameAsked) return;
+    state.ui.nameAsked = true;
+    saveQuiet();
+    const r = await showAlert({
+      title: 'What’s your name?',
+      message: reason || 'Plates you mark on this phone will say you spotted them. You can change who spotted a plate on its page.',
+      input: { placeholder: 'Your name', maxLength: 30, autocapitalize: 'words' },
+      buttons: [{ label: 'Not Now', style: 'cancel', value: false }, { label: 'Save', style: 'preferred', value: true }],
+    });
+    const name = (r.text || '').trim().slice(0, 30);
+    if (r.value && name) { state.settings.liveName = name; commit(); toast({ text: 'Hi, ' + name + '!', icon: 'check', duration: 2500 }); }
+  }
+
   function findPlate(abbr) {
     const p = PLATE_BY_ABBR[abbr];
     if (state.game.found[abbr]) return false;
@@ -3029,6 +3047,9 @@
     const wasEnded = !!state.game.endedAt;
     if (leavesView(abbr, true)) ghostTile(rowEls.get(abbr), true);
     state = markFound(state, abbr, now, Loc.forFind(abbr, now));
+    // Whoever taps it gets the credit; it can be changed on the plate's page.
+    const me = myName();
+    if (me) state.game.notes[abbr] = Object.assign({}, state.game.notes[abbr], { by: me });
     commit({ animate: true, moved: abbr });
     requestPersist();
     if (wasEnded) toast({ text: 'Trip resumed', duration: 2500 });
@@ -3068,15 +3089,24 @@
     }
   }
 
-  // Tap toggles a plate; touch and hold a found plate (or tap its ⓘ) for its details.
+  // Tap an unfound plate to find it, or a found one for its details.
+  // Touch and hold a found plate to remove it (after a confirmation).
   let press = null;
   function onListClick(e) {
     const li = e.target.closest('.row-item');
     if (!li) return;
     const abbr = li.dataset.abbr;
     if (press && press.fired && press.abbr === abbr) { press = null; return; }
-    if (e.target.closest('.row-info')) { hidePanel(); openDetail(state.game.id, abbr); return; }
-    if (state.game.found[abbr]) unfindPlate(abbr); else findPlate(abbr);
+    if (state.game.found[abbr]) { hidePanel(); openDetail(state.game.id, abbr); } else findPlate(abbr);
+  }
+  async function confirmRemove(abbr) {
+    const p = PLATE_BY_ABBR[abbr];
+    const r = await showAlert({
+      title: 'Remove ' + p.name + '?',
+      message: p.name + ' will move back to To Find, along with where and when you spotted it.',
+      buttons: [{ label: 'Cancel', style: 'cancel', value: false }, { label: 'Remove', style: 'destructive', value: true }],
+    });
+    if (r.value && state.game.found[abbr]) unfindPlate(abbr);
   }
   function onPressStart(e) {
     const li = e.target.closest('.row-item');
@@ -3086,7 +3116,9 @@
       if (!state.game.found[abbr] || !press || press.abbr !== abbr) return;
       press.fired = true;
       hidePanel();
-      openDetail(state.game.id, abbr);
+      li.classList.add('pressed');
+      setTimeout(() => li.classList.remove('pressed'), 220);
+      confirmRemove(abbr);
     }, 520) };
   }
   function onPressMove(e) {
@@ -3525,6 +3557,7 @@
       text: (state.game.sync ? 'Joined the live trip. ' : mode === 'merge' ? 'Merged. ' : mode === 'new' ? 'Added as a new game. ' : 'Imported. ') + total + ' of ' + TOTAL + ' found.', icon: 'check', duration: 6000,
       action: { label: 'Undo', undo: true, fn: () => { restoreSnap(before); commit(); } },
     });
+    if (state.game.sync) setTimeout(() => askNameOnce('So everyone in the trip sees who spotted each plate. You can change who spotted a plate on its page.'), 900);
   }
 
   async function checkHashForGame() {
@@ -3682,6 +3715,9 @@
     title: 'Settings',
     render() {
       return '<div class="page-pad">' +
+        '<h3 class="group-header">Your Name</h3>' +
+        '<div class="cell-group pad"><input class="field" id="myName" type="text" maxlength="30" placeholder="e.g. Ellie" autocapitalize="words" autocomplete="off" autocorrect="off" enterkeyhint="done" value="' + esc(myName()) + '"></div>' +
+        '<p class="group-footer">Plates you mark on this phone say you spotted them. To credit someone else, open the plate and change Spotted By.</p>' +
         '<h3 class="group-header">Appearance</h3>' +
         '<div class="cell-group pad">' + segmented('appearance', [['system', 'System'], ['light', 'Light'], ['dark', 'Dark']], state.settings.appearance) + '</div>' +
         locationSettings() +
@@ -3689,6 +3725,12 @@
         '<div class="cell-group pad">' + segmented('foundSort', [['alpha', 'A to Z'], ['recent', 'Recently Found']], state.settings.foundSort) + '</div>' +
         '<p class="group-footer">Progress saves automatically on this phone. Export a backup before a long trip.</p>' +
         '</div>';
+    },
+    mounted(el) {
+      const input = el.querySelector('#myName');
+      input.addEventListener('input', () => { state.settings.liveName = input.value.trim().slice(0, 30); saveQuiet(); });
+      input.addEventListener('change', () => { try { Live.sendNow(); } catch (e) { /* not live */ } });
+      input.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); input.blur(); } });
     },
     actions: {
       appearance: (el) => { state.settings.appearance = el.dataset.value; applyTheme(); commit(); },
@@ -3727,6 +3769,7 @@
         '<p class="group-footer">On the other phone, open the app from the Home Screen, go to More › Join a Trip, and scan this code. A texted link works too: copy it, then tap Paste a Link Instead.</p>' +
         '</div>';
     },
+    mounted() { setTimeout(() => askNameOnce('So everyone who joins sees who spotted each plate. You can change who spotted a plate on its page.'), 500); },
     actions: {
       share: shareGame,
       copy: async () => { toast(await copyText(gameLink()) ? { text: 'Link copied', icon: 'check' } : { text: "Couldn't copy the link" }); },
@@ -5592,6 +5635,7 @@
 
   function knownSpotters() {
     const names = new Map();
+    if (myName()) names.set(myName().toLowerCase(), myName());
     allGames(state).forEach((g) => Object.values(g.notes).forEach((n) => { if (n.by) names.set(n.by.toLowerCase(), n.by); }));
     return [...names.values()].sort((a, b) => a.localeCompare(b)).slice(0, 12);
   }

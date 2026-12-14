@@ -1969,3 +1969,5 @@ button.trip-name { display: flex; align-items: center; gap: 8px; width: 100%; pa
 .trip-edit { flex-shrink: 0; width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; background: var(--fill); color: var(--accent); }
 .trip-edit svg { width: 15px; height: 15px; }
 .map-chip[hidden] { display: none !important; }
+.row-item.pressed .row { transform: scale(.94); transition: transform .18s ease-out; }
+@media (prefers-reduced-motion: reduce) { .row-item.pressed .row { transform: none; } }
