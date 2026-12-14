@@ -1971,3 +1971,8 @@ button.trip-name { display: flex; align-items: center; gap: 8px; width: 100%; pa
 .map-chip[hidden] { display: none !important; }
 .row-item.pressed .row { transform: scale(.94); transition: transform .18s ease-out; }
 @media (prefers-reduced-motion: reduce) { .row-item.pressed .row { transform: none; } }
+
+/* 1.7.4: the compact bar is invisible at the top of Plates, so it can't leave a blur over the header
+   (iPhone sometimes keeps a stale blur layer until the page scrolls). */
+html[data-tab="plates"]:not(.title-collapsed) .navbar { visibility: hidden; background: transparent; -webkit-backdrop-filter: none; backdrop-filter: none; box-shadow: none; }
+.hero { padding-top: 12px; }

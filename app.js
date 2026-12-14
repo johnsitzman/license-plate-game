@@ -15,7 +15,7 @@
    * 1. CORE
    * ===================================================================== */
 
-  const APP_VERSION = '1.7.3';
+  const APP_VERSION = '1.7.4';
   const SCHEMA_VERSION = 2;
   const STORAGE_KEY = 'plateSpotter.state';
   const MILESTONES = [10, 25, 50];
@@ -6677,6 +6677,11 @@
   measureDock();
   onViewport();
   onScroll();
+  // iPhone home-screen apps can open with stale safe-area and blur layers that only settle on the
+  // first scroll; a 1px nudge (invisible) makes them settle right away.
+  const settle = () => requestAnimationFrame(() => { if (root.scrollY === 0) { root.scrollTo(0, 1); requestAnimationFrame(() => { root.scrollTo(0, 0); onScroll(); }); } });
+  root.addEventListener('load', () => setTimeout(settle, 60));
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) setTimeout(settle, 60); });
   requestPersist();
   Loc.boot();
   Awake.sync();
