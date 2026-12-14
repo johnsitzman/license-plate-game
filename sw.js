@@ -8,7 +8,7 @@
  *   ofm-recent-v1  map tiles seen recently (trimmed to the newest few thousand)
  *   ofm-assets-v1  map style, icons and fonts
  *   sat-recent-v1  aerial photos seen recently (trimmed) */
-const VERSION = '1.7.5';
+const VERSION = '1.7.6';
 const CACHE = 'plate-spotter-' + VERSION;
 const ASSETS = [
   './',
