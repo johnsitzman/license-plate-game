@@ -1,0 +1,5 @@
+{
+  "addressSearch": "https://nominatim.openstreetmap.org/search",
+  "credit": "OpenStreetMap Nominatim",
+  "creditUrl": "https://nominatim.openstreetmap.org/"
+}

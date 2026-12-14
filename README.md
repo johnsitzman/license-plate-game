@@ -59,6 +59,10 @@ Plates found before 1.7.9 get the second group filled in once, marked `later: 1`
 - **Move Pin** (on a plate's page) opens a street map with the pin fixed in the middle. Saving puts the pin there and sets the plate's time to when the recorded route passed that spot (within 2 km of the route; otherwise the time stays). Every plate's number, previous plate and distance so far are worked out again. The phone's GPS spot and the original time stay in the plate's record, and **GPS Spot** puts both back.
 - **Trip Start** and **Destination** (Trips tab) join the route: the drive from the start to the first recorded point, and from the last point to the destination once the trip is finished, are filled in along roads and count toward distance. Both sync in live trips.
 
+## Address search
+
+The pin mover's search box looks up addresses with [OpenStreetMap Nominatim](https://nominatim.openstreetmap.org/), following its [usage policy](https://operations.osmfoundation.org/policies/nominatim/): a lookup only happens when you tap Search (never while typing), at most one per second, results are remembered on the phone for 30 days, and the source is credited. `search-config.json` names the service, so it can be switched (or turned off with `"addressSearch": ""`) by editing that file on the website, with no app update. Town names also match instantly from the built-in map data, with no signal.
+
 ## Live trips
 
 - Sharing a trip (Share Game, or Trips › Make This Trip Live) gives it a private channel. The link and QR code carry `&live=<topic>.<key>`; anyone who imports or merges it joins, and every find, un-find, rename or finish reaches the other phones within about a second.

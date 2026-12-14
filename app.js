@@ -15,7 +15,7 @@
    * 1. CORE
    * ===================================================================== */
 
-  const APP_VERSION = '1.9.0';
+  const APP_VERSION = '1.9.1';
   const SCHEMA_VERSION = 2;
   const STORAGE_KEY = 'plateSpotter.state';
   const MILESTONES = [10, 25, 50];
@@ -4001,7 +4001,8 @@
       '</div>' +
       '<p class="group-footer">' + esc(msg) + '</p>' +
       '<p class="group-footer small">Fill Gaps draws the roads you most likely drove while the app was closed (dotted on the map). Routes from ' +
-        '<a href="https://routing.openstreetmap.de/about.html" target="_blank" rel="noopener">FOSSGIS e.V.</a>, data © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors.</p>' +
+        '<a href="https://routing.openstreetmap.de/about.html" target="_blank" rel="noopener">FOSSGIS e.V.</a>, data © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors. ' +
+        'Address search when moving a pin: <a href="https://nominatim.openstreetmap.org/" target="_blank" rel="noopener">OpenStreetMap Nominatim</a> (only when you tap Search).</p>' +
       '<h3 class="group-header">Distances</h3>' +
       '<div class="cell-group pad">' + segmented('units', [['mi', 'Miles'], ['km', 'Kilometers']], state.settings.units) + '</div>';
   }
@@ -5913,6 +5914,77 @@
   /* ---------- Moving a plate's pin ----------
    * A street map with a pin fixed in the middle: drag the map until the pin sits where you
    * saw the plate, then save. Works for any found plate, in this trip or a saved one. */
+  /* ---------- Address search ----------
+   * Uses OpenStreetMap's Nominatim. Its rules (operations.osmfoundation.org/policies/nominatim):
+   * searches only when the person asks (no search-as-you-type), at most one per second, results
+   * kept and reused, the source credited, and the service can be switched without an app update:
+   * search-config.json on the website names the service (or turns address search off). */
+  const AddressSearch = (function () {
+    const DEFAULT = { url: 'https://nominatim.openstreetmap.org/search', credit: 'OpenStreetMap Nominatim', creditUrl: 'https://nominatim.openstreetmap.org/' };
+    const CACHE_KEY = 'plateSpotter.addrCache';
+    let config = null, configAt = 0, last = 0;
+    let cache = {};
+    try { cache = JSON.parse(localStorage.getItem(CACHE_KEY) || '{}') || {}; } catch (e) { cache = {}; }
+    const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+    async function getConfig() {
+      if (config && Date.now() - configAt < 6 * 36e5) return config;
+      try {
+        const r = await fetch('search-config.json?t=' + Date.now(), { cache: 'no-store' });
+        const j = r.ok ? await r.json() : null;
+        if (j && typeof j.addressSearch === 'string') {
+          config = { url: j.addressSearch, credit: String(j.credit || DEFAULT.credit), creditUrl: String(j.creditUrl || DEFAULT.creditUrl) };
+        }
+      } catch (e) { /* offline or missing: keep what we had */ }
+      if (!config) config = DEFAULT;
+      configAt = Date.now();
+      return config;
+    }
+    function remember(key, results) {
+      cache[key] = { t: Date.now(), r: results };
+      const keys = Object.keys(cache);
+      if (keys.length > 60) keys.sort((a, b) => cache[a].t - cache[b].t).slice(0, keys.length - 60).forEach((k) => delete cache[k]);
+      try { localStorage.setItem(CACHE_KEY, JSON.stringify(cache)); } catch (e) { /* ignore */ }
+    }
+    /** How close to zoom for a result: a house or business, a street, or a whole town. */
+    const zoomFor = (x) => { const rank = +x.place_rank || 0; return rank >= 26 ? 17 : rank >= 17 ? 15 : rank >= 13 ? 12 : 9; };
+
+    async function find(text, near) {
+      const key = norm(text);
+      if (!key) return { results: [] };
+      const cfg = await getConfig();
+      const out = (results) => ({ results, credit: cfg.credit, creditUrl: cfg.creditUrl });
+      const hit = cache[key];
+      if (hit && Date.now() - hit.t < 30 * 864e5) return out(hit.r);
+      if (!cfg.url) return { error: 'Address search is turned off for now. Type a town name, or drag the map.' };
+      if (!navigator.onLine) return { error: 'Address search needs signal. Town names still work, or drag the map.' };
+      const since = Date.now() - last;
+      if (since < 1100) await wait(1100 - since);
+      last = Date.now();
+      const params = new URLSearchParams({ q: text.trim().slice(0, 200), format: 'jsonv2', limit: '5', countrycodes: 'us,ca', 'accept-language': 'en' });
+      if (near) params.set('viewbox', [near.lon - 4, near.lat + 3, near.lon + 4, near.lat - 3].map((v) => v.toFixed(3)).join(','));
+      let res;
+      try {
+        res = await fetch(cfg.url + '?' + params.toString(), { credentials: 'omit' });
+      } catch (e) { return { error: 'Couldn’t reach address search. Check your signal and try again.' }; }
+      if (res.status === 429 || res.status === 403) return { error: 'Address search is busy. Try again in a minute, or drag the map.' };
+      if (!res.ok) return { error: 'Address search isn’t working right now. Try a town name, or drag the map.' };
+      let list = [];
+      try { list = await res.json(); } catch (e) { list = []; }
+      const results = (Array.isArray(list) ? list : []).map((x) => {
+        const lat = parseFloat(x.lat), lon = parseFloat(x.lon);
+        if (!isNum(lat) || !isNum(lon)) return null;
+        const parts = String(x.display_name || '').split(',').map((v) => v.trim()).filter(Boolean);
+        const title = x.name || parts[0] || 'Result';
+        const detail = parts.filter((v) => v !== title && v !== 'United States' && v !== 'Canada').slice(0, 4).join(', ');
+        return { lat, lon, title: title.slice(0, 80), detail: detail.slice(0, 120), zoom: zoomFor(x) };
+      }).filter(Boolean);
+      remember(key, results);
+      return out(results);
+    }
+    return { find };
+  })();
+
   const PinPicker = (function () {
     let el = null, map = null, mapFailed = false, styleKind = null;
     let cur = null; // { gameId, abbr } for a plate, or { gameId, which: 'from' | 'to' } for the trip's ends
@@ -5930,7 +6002,7 @@
         '<div class="picker-map" id="pickerMap"></div>' +
         '<div class="picker-pin" aria-hidden="true"><span class="picker-pin-head"></span><span class="picker-pin-dot"></span></div>' +
         '<div class="picker-top"><button type="button" class="picker-cancel">Cancel</button><h2 class="picker-title"></h2><span></span>' +
-          '<div class="picker-search"><input type="search" class="field" placeholder="Search for a town" autocomplete="off" autocorrect="off" autocapitalize="words" enterkeyhint="search"><ul class="picker-results" hidden></ul></div>' +
+          '<div class="picker-search"><input type="search" class="field" placeholder="Search an address or town" autocomplete="off" autocorrect="off" autocapitalize="words" enterkeyhint="search"><ul class="picker-results" hidden></ul></div>' +
         '</div>' +
         '<p class="picker-hint">Drag the map to move the pin</p>' +
         '<p class="picker-note" hidden></p>' +
@@ -5953,25 +6025,30 @@
       const input = q('.picker-search input'), list = q('.picker-results');
       input.addEventListener('input', () => showResults(input.value));
       input.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') { e.preventDefault(); const f = list.querySelector('button'); if (f) f.click(); }
+        if (e.key === 'Enter') { e.preventDefault(); addressSearch(input.value); }
       });
       list.addEventListener('mousedown', (e) => e.preventDefault());
       list.addEventListener('click', (e) => {
-        const btn = e.target.closest('button[data-i]');
+        if (e.target.closest('a')) return;
+        if (e.target.closest('button[data-addr]')) { addressSearch(input.value); return; }
+        const btn = e.target.closest('button[data-i], button[data-a]');
         if (!btn || !map) return;
-        const c = lastResults[+btn.dataset.i];
+        const c = btn.dataset.i != null ? lastResults[+btn.dataset.i] : lastAddr[+btn.dataset.a];
         input.value = ''; list.hidden = true; input.blur();
-        map.flyTo({ center: [c.lon, c.lat], zoom: Math.max(map.getZoom(), 12), duration: reduceMotion() ? 0 : 900 });
+        map.flyTo({ center: [c.lon, c.lat], zoom: c.zoom || Math.max(map.getZoom(), 12), duration: reduceMotion() ? 0 : 900 });
       });
       el.addEventListener('keydown', (e) => { if (e.key === 'Escape') close(); });
     }
 
-    let lastResults = [];
-    /** Towns from the map data built into the app, so search works with no signal. */
+    let lastResults = [], lastAddr = [];
+    const addrRow = (text) => '<li><button type="button" class="addr-go" data-addr="1">' + ICON.pin + '<span>Search for “<b>' + esc(text.trim().slice(0, 60)) + '</b>”</span></button></li>';
+    /** While typing: towns from the map data built into the app (works with no signal), plus a row to
+     *  look up the full address. Addresses are only looked up when you ask (the lookup service's rules). */
     function showResults(text) {
       const list = q('.picker-results');
       const t = norm(text);
-      if (t.length < 2 || !Geo.ready()) { list.hidden = true; return; }
+      if (t.length < 2) { list.hidden = true; return; }
+      if (!Geo.ready()) { list.innerHTML = addrRow(text); list.hidden = false; return; }
       const scored = [];
       for (const c of Geo.cities()) {
         const n = norm(c.name);
@@ -5982,10 +6059,32 @@
       }
       scored.sort((x, y) => x[0] - y[0]);
       lastResults = scored.slice(0, 6).map((x) => x[1]);
-      list.innerHTML = lastResults.length
-        ? lastResults.map((c, i) => '<li><button type="button" data-i="' + i + '"><b>' + esc(c.name.replace(/\s+/g, ' ')) + '</b>, ' + esc(c.region) + '</button></li>').join('')
-        : '<li class="none">No towns found. Drag the map instead.</li>';
+      list.innerHTML = (t.length >= 3 ? addrRow(text) : '') +
+        lastResults.map((c, i) => '<li><button type="button" data-i="' + i + '"><b>' + esc(c.name.replace(/\s+/g, ' ')) + '</b>, ' + esc(c.region) + '</button></li>').join('');
+      list.hidden = !list.innerHTML;
+    }
+
+    async function addressSearch(text) {
+      const list = q('.picker-results');
+      const t = String(text || '').trim();
+      if (t.length < 3) return;
+      list.innerHTML = '<li class="none">Searching…</li>';
       list.hidden = false;
+      const c = center();
+      const r = await AddressSearch.find(t, c ? { lat: c.lat, lon: c.lng } : null);
+      if (norm(q('.picker-search input').value) !== norm(t)) return; // typed something else meanwhile
+      if (r.error) {
+        // Keep the built-in town matches below the message, so you can still jump with no signal.
+        showResults(t);
+        list.innerHTML = '<li class="none">' + esc(r.error) + '</li>' + list.innerHTML.replace(/^<li><button type="button" class="addr-go"[\s\S]*?<\/li>/, '');
+        list.hidden = false;
+        return;
+      }
+      lastAddr = r.results;
+      list.innerHTML = (r.results.length
+        ? r.results.map((x, i) => '<li><button type="button" class="addr" data-a="' + i + '"><b>' + esc(x.title) + '</b><small>' + esc(x.detail) + '</small></button></li>').join('')
+        : '<li class="none">No match. Try adding the city and state.</li>') +
+        '<li class="credit">Address search: <a href="' + esc(r.creditUrl) + '" target="_blank" rel="noopener">' + esc(r.credit) + '</a>, data © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors</li>';
     }
 
     const center = () => (map ? map.getCenter() : null);
