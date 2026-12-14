@@ -15,7 +15,7 @@
    * 1. CORE
    * ===================================================================== */
 
-  const APP_VERSION = '1.7.9';
+  const APP_VERSION = '1.9.0';
   const SCHEMA_VERSION = 2;
   const STORAGE_KEY = 'plateSpotter.state';
   const MILESTONES = [10, 25, 50];
@@ -371,7 +371,7 @@
   }
 
   function emptyGame() {
-    return { id: '', name: '', createdAt: null, startedAt: null, endedAt: null, found: {}, locs: {}, notes: {}, info: {}, past: {}, track: [], fills: {}, sync: null, mt: {}, nmt: null, emt: null };
+    return { id: '', name: '', createdAt: null, startedAt: null, endedAt: null, found: {}, locs: {}, notes: {}, info: {}, past: {}, from: null, to: null, rmt: null, track: [], fills: {}, sync: null, mt: {}, nmt: null, emt: null };
   }
 
   function defaultState() {
@@ -398,6 +398,7 @@
     if (isNum(l.spd) && l.spd >= 0) out.spd = round(l.spd, 1);
     if (isNum(l.hd) && l.hd >= 0 && l.hd <= 360) out.hd = Math.round(l.hd);
     if (l.approx) out.approx = true;
+    if (l.moved) out.moved = true;
     return out;
   }
 
@@ -435,6 +436,15 @@
       out.push(r);
     });
     return out.length ? out.slice(-MAX_PAST) : null;
+  }
+
+  /** The trip's starting point or destination: { lat, lon, name }. */
+  function sanitizePlace(o) {
+    const l = o && sanitizeLoc(o);
+    if (!l) return null;
+    const out = { lat: l.lat, lon: l.lon };
+    if (typeof o.name === 'string' && o.name.trim()) out.name = o.name.trim().slice(0, 60);
+    return out;
   }
 
   /** Accepts anything; returns a valid game object, dropping what doesn't make sense. */
@@ -475,6 +485,9 @@
     if (g.past && typeof g.past === 'object') {
       for (const [a, list] of Object.entries(g.past)) { const c = PLATE_BY_ABBR[a] && sanitizePast(list); if (c) out.past[a] = c; }
     }
+    out.from = sanitizePlace(g.from);
+    out.to = sanitizePlace(g.to);
+    if (isTs(g.rmt)) out.rmt = g.rmt;
     if (Array.isArray(g.track)) {
       out.track = g.track.filter((p) => Array.isArray(p) && isTs(p[0]) && isNum(p[1]) && isNum(p[2]) &&
         Math.abs(p[1]) <= 90 && Math.abs(p[2]) <= 180).map((p) => [p[0], round(p[1], 4), round(p[2], 4)]);
@@ -484,7 +497,7 @@
     if (g.fills && typeof g.fills === 'object') {
       let n = 0;
       for (const [k, f] of Object.entries(g.fills)) {
-        if (n >= MAX_FILLS || !/^\d+-\d+$/.test(k) || !f || typeof f !== 'object') continue;
+        if (n >= MAX_FILLS || !FILL_KEY_RE.test(k) || !f || typeof f !== 'object') continue;
         if (Array.isArray(f.p) && f.p.length >= 4 && f.p.length <= 8000 && f.p.length % 2 === 0 && f.p.every(isNum) && isNum(f.km) && f.km >= 0) {
           out.fills[k] = { p: f.p.map((v) => round(v, 5)), km: round(f.km, 2), s: isNum(f.s) && f.s > 0 ? Math.round(f.s) : 0 };
           n++;
@@ -622,6 +635,94 @@
     delete next.game.notes[abbr];
     delete next.game.info[abbr];
     return next;
+  }
+
+  /** When the recorded route passed a spot: { t, km (how far the spot is from the route), est }, or null
+   *  if the route never came within 2 km. Where the route passes the same spot twice, the pass nearest
+   *  in time to `near` wins. The plate's own pin is left out, so a wrong GPS fix can't pull the answer. */
+  const ROUTE_SNAP_KM = 2;
+  function timeAtSpot(game, abbr, lat, lon, near) {
+    const g = Object.assign({}, game, { locs: Object.assign({}, game.locs) });
+    delete g.locs[abbr];
+    const pts = routePoints(g);
+    if (!pts.length) return null;
+    const kx = 111.32 * Math.cos(lat * Math.PI / 180), ky = 110.57;
+    const xy = (p) => [(p.lon - lon) * kx, (p.lat - lat) * ky];
+    const cands = [];
+    const add = (t, d, est) => cands.push({ t: Math.round(t), km: d, est: !!est });
+    if (pts.length === 1) { const [x, y] = xy(pts[0]); add(pts[0].t, Math.hypot(x, y), pts[0].est); }
+    for (let i = 1; i < pts.length; i++) {
+      const a = pts[i - 1], b = pts[i];
+      const [ax, ay] = xy(a), [bx, by] = xy(b);
+      const dx = bx - ax, dy = by - ay, len2 = dx * dx + dy * dy;
+      const segKm = Math.sqrt(len2), h = (b.t - a.t) / 36e5;
+      if (h > 0 && segKm / h > 250 && segKm > 5) continue; // a jump, not a drive
+      const f = len2 ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / len2)) : 0;
+      add(a.t + f * (b.t - a.t), Math.hypot(ax + f * dx, ay + f * dy), a.est || b.est);
+    }
+    const best = Math.min(...cands.map((c) => c.km));
+    if (!(best <= ROUTE_SNAP_KM)) return null;
+    const close = cands.filter((c) => c.km <= best + 0.3);
+    close.sort((x, y) => Math.abs(x.t - near) - Math.abs(y.t - near) || x.km - y.km);
+    return close[0];
+  }
+
+  /** Works out every plate's number, day, previous plate and distance so far again, from the times as they are now. */
+  const ORDER_KEYS = ['n', 'day', 'of', 'prev', 'gapS', 'local', 'wd', 'kmSoFar', 'sinceStartS'];
+  function renumberFinds(game) {
+    for (const a of Object.keys(game.info)) {
+      const i = Object.assign({}, game.info[a]);
+      ORDER_KEYS.forEach((k) => delete i[k]);
+      game.info[a] = i;
+    }
+    fillFindInfo(game);
+  }
+
+  /** Puts a find's pin where the person says it belongs. The phone's own GPS spot is kept in the record.
+   *  The find's time moves to when the route passed the new spot, and every plate's order follows. */
+  function movePin(game, abbr, lat, lon, now) {
+    const l = sanitizeLoc({ lat, lon, moved: true });
+    if (!l || !game.found[abbr]) return false;
+    const old = game.locs[abbr];
+    const i = Object.assign({}, game.info[abbr]);
+    const when = timeAtSpot(game, abbr, l.lat, l.lon, game.found[abbr]);
+    if (when && when.t !== game.found[abbr]) {
+      if (!('origAt' in i)) i.origAt = game.found[abbr];
+      game.found[abbr] = when.t;
+      i.timeFrom = when.est ? 'route-estimated' : 'route';
+      i.routeKm = round(when.km, 2);
+      if (game.startedAt && when.t < game.startedAt) game.startedAt = when.t;
+    } else if (!when) {
+      i.timeFrom = 'kept';
+    }
+    if (old && !old.moved && !('gpsLat' in i)) {
+      i.gpsLat = old.lat; i.gpsLon = old.lon;
+      if (isNum(old.acc)) i.gpsAcc = old.acc;
+    }
+    if (!old && !('gpsLat' in i)) i.gpsLat = null; // there was no GPS spot
+    i.pinMoves = (i.pinMoves || 0) + 1;
+    i.pinMovedAt = now;
+    // Where you were gets worked out again for the new spot.
+    ['geo', 'inState', 'inHome', 'homeKm', 'town', 'townState', 'townKm'].forEach((k) => delete i[k]);
+    game.info[abbr] = i;
+    game.locs[abbr] = l;
+    renumberFinds(game);
+    return true;
+  }
+  /** Puts a moved pin back on the phone's original GPS spot. */
+  function resetPin(game, abbr) {
+    const i = game.info[abbr];
+    if (!game.found[abbr] || !i || !isNum(i.gpsLat) || !isNum(i.gpsLon)) return false;
+    const l = sanitizeLoc({ lat: i.gpsLat, lon: i.gpsLon, acc: i.gpsAcc });
+    if (!l) return false;
+    game.locs[abbr] = l;
+    const n = Object.assign({}, i);
+    if (isTs(i.origAt)) game.found[abbr] = i.origAt;
+    ['gpsLat', 'gpsLon', 'gpsAcc', 'origAt', 'timeFrom', 'routeKm', 'geo', 'inState', 'inHome', 'homeKm', 'town', 'townState', 'townKm'].forEach((k) => delete n[k]);
+    n.pinResetAt = Date.now();
+    game.info[abbr] = n;
+    renumberFinds(game);
+    return true;
   }
 
   /** Keeps a removed sighting (when, where, who, its record) in the plate's history. */
@@ -958,7 +1059,9 @@
   function liveBody(g, a) {
     if (!g.found[a]) return '';
     const l = g.locs[a], n = g.notes[a] || {};
-    return JSON.stringify([g.found[a], l ? round(l.lat, 5) : null, l ? round(l.lon, 5) : null, n.by || '', n.text || '']);
+    const b = [g.found[a], l ? round(l.lat, 5) : null, l ? round(l.lon, 5) : null, n.by || '', n.text || ''];
+    if (l && l.moved) b.push(1);
+    return JSON.stringify(b);
   }
   const liveMt = (g, a) => g.mt[a] || g.found[a] || 0;
   /** Stamps plates (and the name and finish) whose content differs from `known` (a map from liveBodies). */
@@ -969,13 +1072,16 @@
     }
     if ((g.name || '') !== known.n) { g.nmt = now; changed = true; }
     if ((g.endedAt || null) !== known.e) { g.emt = now; changed = true; }
+    if (routeEnds(g) !== (known.r || '')) { g.rmt = now; changed = true; }
     return changed;
   }
   function liveBodies(g) {
     const p = {};
     PLATES.forEach((x) => { const b = liveBody(g, x.abbr); if (b) p[x.abbr] = b; });
-    return { p, n: g.name || '', e: g.endedAt || null };
+    return { p, n: g.name || '', e: g.endedAt || null, r: routeEnds(g) };
   }
+  /** The trip's start and destination as one comparable string. */
+  const routeEnds = (g) => (g.from || g.to ? JSON.stringify([g.from || null, g.to || null]) : '');
   function buildLiveMsg(g, dev, who, now) {
     const p = {};
     PLATES.forEach(({ abbr: a }) => {
@@ -983,29 +1089,39 @@
       if (!mt) return;
       if (!g.found[a]) { p[a] = [0, mt]; return; }
       const l = g.locs[a], n = g.notes[a] || {};
-      const r = [g.found[a], mt, l ? round(l.lat, 5) : null, l ? round(l.lon, 5) : null, n.by || '', n.text || ''];
+      const r = [g.found[a], mt, l ? round(l.lat, 5) : null, l ? round(l.lon, 5) : null, n.by || '', n.text || '', l && l.moved ? 1 : ''];
       while (r.length > 2 && (r[r.length - 1] === '' || r[r.length - 1] === null)) r.pop();
       p[a] = r;
     });
-    return { v: 1, d: dev, w: who || '', t: now, n: g.name || '', nm: g.nmt || 0, e: g.endedAt || 0, em: g.emt || 0, s: g.startedAt || 0, p };
+    const m = { v: 1, d: dev, w: who || '', t: now, n: g.name || '', nm: g.nmt || 0, e: g.endedAt || 0, em: g.emt || 0, s: g.startedAt || 0, p };
+    if (g.from || g.to || g.rmt) { m.r = routeEnds(g); m.rm = g.rmt || 0; }
+    return m;
   }
   /** Merges a received message into a game. Returns { game, changes, behind }:
    *  changes lists plates this phone takes from the message; behind means the sender lacks something we have. */
   function mergeLive(game, m) {
     const g = sanitizeGame(game);
     const changes = [];
-    let behind = false;
+    let behind = false, retimed = false;
     if (!m || m.v !== 1 || !m.p || typeof m.p !== 'object') return { game: g, changes, behind: false };
     const setFrom = (a, r) => {
       if (!r[0]) { archiveFind(g, a, Date.now()); delete g.found[a]; delete g.locs[a]; delete g.notes[a]; delete g.info[a]; return; }
-      if (g.found[a] && g.found[a] !== r[0]) { archiveFind(g, a, Date.now()); delete g.info[a]; } // a different sighting replaces ours
+      if (g.found[a] && g.found[a] !== r[0]) {
+        if (r[6] === 1) retimed = true; // the same sighting, its pin (and so its time) moved by hand
+        else { archiveFind(g, a, Date.now()); delete g.info[a]; } // a different sighting replaces ours
+      }
       g.found[a] = r[0];
-      const l = isNum(r[2]) && isNum(r[3]) ? sanitizeLoc({ lat: r[2], lon: r[3] }) : null;
+      const l = isNum(r[2]) && isNum(r[3]) ? sanitizeLoc({ lat: r[2], lon: r[3], moved: r[6] === 1 }) : null;
       if (l) g.locs[a] = l; else delete g.locs[a];
       const by = typeof r[4] === 'string' ? r[4].trim().slice(0, 30) : '', text = typeof r[5] === 'string' ? r[5].trim().slice(0, 300) : '';
       if (by || text) g.notes[a] = Object.assign(by ? { by } : {}, text ? { text } : {}); else delete g.notes[a];
     };
-    const remoteBody = (r) => (r[0] ? JSON.stringify([r[0], isNum(r[2]) ? round(r[2], 5) : null, isNum(r[3]) ? round(r[3], 5) : null, r[4] || '', r[5] || '']) : '');
+    const remoteBody = (r) => {
+      if (!r[0]) return '';
+      const b = [r[0], isNum(r[2]) ? round(r[2], 5) : null, isNum(r[3]) ? round(r[3], 5) : null, r[4] || '', r[5] || ''];
+      if (r[6] === 1 && isNum(r[2]) && isNum(r[3])) b.push(1);
+      return JSON.stringify(b);
+    };
     for (const { abbr: a } of PLATES) {
       const raw = m.p[a];
       const r = Array.isArray(raw) && isNum(raw[1]) && (raw[0] === 0 || isTs(raw[0])) ? raw : null;
@@ -1016,8 +1132,10 @@
       const before = liveBody(g, a);
       if (lf && rf) {
         // Found on both: the earliest sighting wins; for the same sighting, the newest edit (or, on a tie, the larger body).
+        // A pin someone moved by hand also moves its time, so there the newest edit wins.
         const rb = remoteBody(r);
-        if (r[0] < g.found[a] || (r[0] === g.found[a] && (R > L || (R === L && rb > before)))) setFrom(a, r);
+        const handMoved = r[6] === 1 || !!(g.locs[a] && g.locs[a].moved);
+        if (handMoved ? (R > L || (R === L && rb > before)) : (r[0] < g.found[a] || (r[0] === g.found[a] && (R > L || (R === L && rb > before))))) setFrom(a, r);
         g.mt[a] = Math.max(L, R);
       } else if (R > L || (R === L && rf && !lf)) {
         setFrom(a, r);
@@ -1036,8 +1154,15 @@
     };
     if (pick(g.name || '', g.nmt, typeof m.n === 'string' ? m.n.trim().slice(0, 60) : '', isTs(m.nm) ? m.nm : 0, (v, t) => { g.name = v; g.nmt = t; })) behind = true;
     if (pick(g.endedAt || 0, g.emt, isTs(m.e) ? m.e : 0, isTs(m.em) ? m.em : 0, (v, t) => { g.endedAt = v || null; g.emt = t; })) behind = true;
+    if (typeof m.r === 'string' || isTs(m.rm)) {
+      let rf = null, rt = null;
+      try { const x = JSON.parse(m.r || '[null,null]'); rf = sanitizePlace(x[0]); rt = sanitizePlace(x[1]); } catch (e) { /* ignore */ }
+      const theirs = rf || rt ? JSON.stringify([rf, rt]) : '';
+      if (pick(routeEnds(g), g.rmt, theirs, isTs(m.rm) ? m.rm : 0, (v, t) => { g.from = rf; g.to = rt; g.rmt = t; })) behind = true;
+    } else if (g.rmt) behind = true;
     if (isTs(m.s) && (!g.startedAt || m.s < g.startedAt)) g.startedAt = m.s;
     else if (g.startedAt && g.startedAt !== m.s) behind = true;
+    if (retimed) { try { renumberFinds(g); } catch (e) { /* map data not ready: filled in later */ } }
     return { game: sanitizeGame(g), changes, behind };
   }
 
@@ -1416,7 +1541,33 @@
     const pts = game.track.map((p) => ({ t: p[0], lat: p[1], lon: p[2] }));
     for (const [a, l] of Object.entries(game.locs)) if (!l.approx || !game.track.length) pts.push({ t: game.found[a], lat: l.lat, lon: l.lon, abbr: a });
     pts.sort((x, y) => x.t - y.t);
-    return pts;
+    return withAnchors(game, pts);
+  }
+
+  /* The trip's starting point and destination join the route: the drive from the start to the first
+   * recorded point, and (once the trip is finished) from the last one to the destination. Their times
+   * come from the road route's driving time, or about 80 km/h as the crow flies until that's known. */
+  const anchorKey = (pl) => pl.lat.toFixed(3) + ',' + pl.lon.toFixed(3);
+  function withAnchors(game, pts) {
+    if (!pts.length || (!game.from && !game.to)) return pts;
+    const fills = game.fills || {};
+    const durMs = (a, b, key) => {
+      const f = fills[key];
+      if (f && f.p && f.s) return f.s * 1000;
+      return Math.max(60000, (distanceKm(a.lon, a.lat, b.lon, b.lat) * 1.25 / 80) * 36e5);
+    };
+    const out = pts.slice();
+    if (game.from) {
+      const first = pts[0];
+      const key = 'S' + anchorKey(game.from) + '_' + first.t;
+      out.unshift({ t: Math.round(first.t - durMs(game.from, first, key)), lat: game.from.lat, lon: game.from.lon, anchor: 'start' });
+    }
+    if (game.to && game.endedAt) {
+      const last = pts[pts.length - 1];
+      const key = last.t + '_E' + anchorKey(game.to);
+      out.push({ t: Math.round(last.t + durMs(last, game.to, key)), lat: game.to.lat, lon: game.to.lon, anchor: 'end' });
+    }
+    return out;
   }
 
   /** The route: recorded points, with any gaps (app closed) filled in along the roads you most likely took. */
@@ -1429,8 +1580,9 @@
    * route between its two ends (from a route server), timed so the drive ends when you reopened the app.
    * Filled stretches are marked est (estimated). */
   const GAP_MIN_KM = 3, GAP_MIN_MS = 4 * 60000, GAP_MAX_KM = 1500;
-  const gapKey = (a, b) => a.t + '-' + b.t;
-  const gapSource = (game) => (game.track.length >= 2 ? game.track.map((p) => ({ t: p[0], lat: p[1], lon: p[2] })) : basePoints(game));
+  const gapKey = (a, b) => (a.anchor === 'start' ? 'S' + anchorKey(a) + '_' + b.t : b.anchor === 'end' ? a.t + '_E' + anchorKey(b) : a.t + '-' + b.t);
+  const FILL_KEY_RE = /^(\d+-\d+|S-?\d+\.\d+,-?\d+\.\d+_\d+|\d+_E-?\d+\.\d+,-?\d+\.\d+)$/;
+  const gapSource = (game) => (game.track.length >= 2 ? withAnchors(game, game.track.map((p) => ({ t: p[0], lat: p[1], lon: p[2] }))) : basePoints(game));
 
   /** Gaps worth filling: you moved 3+ km over 4+ minutes with nothing recorded in between. */
   function findGaps(game) {
@@ -1440,6 +1592,8 @@
       const a = pts[i - 1], b = pts[i];
       const km = distanceKm(a.lon, a.lat, b.lon, b.lat);
       const dt = b.t - a.t;
+      const anchor = !!(a.anchor || b.anchor);
+      if (anchor) { if (km >= GAP_MIN_KM && km <= GAP_MAX_KM) out.push({ key: gapKey(a, b), a, b, km, anchor }); continue; }
       if (km < GAP_MIN_KM || dt < GAP_MIN_MS || km > GAP_MAX_KM) continue;
       if (km / (dt / 36e5) > 250) continue; // faster than a car: a GPS glitch or a merged game
       out.push({ key: gapKey(a, b), a, b, km });
@@ -1517,7 +1671,7 @@
     // A route far longer than the straight line (a ferry, a closed road) is more likely wrong than right.
     if (km > gap.km * 3 + 10) return null;
     // A trip that would need you to average over 160 km/h isn't the road you took.
-    if (isNum(route.duration) && km / Math.max(1 / 60, (gap.b.t - gap.a.t) / 36e5) > 160) return null;
+    if (!gap.anchor && isNum(route.duration) && km / Math.max(1 / 60, (gap.b.t - gap.a.t) / 36e5) > 160) return null;
     let pts = simplifyLine(decodePolyline(route.geometry, 6), 0.012);
     if (pts.length > 4000) pts = pts.filter((_, i) => i % Math.ceil(pts.length / 4000) === 0 || i === pts.length - 1);
     if (pts.length < 2) return null;
@@ -1647,7 +1801,7 @@
         let j = 0, acc = 0;
         const step = [];
         // Estimated (filled-in) stretches don't count toward top speed: only real GPS readings do.
-        for (let i = 1; i < seg.length; i++) step.push(isJump(seg[i - 1], seg[i]) || seg[i].est ? null : distanceKm(seg[i - 1].lon, seg[i - 1].lat, seg[i].lon, seg[i].lat));
+        for (let i = 1; i < seg.length; i++) step.push(isJump(seg[i - 1], seg[i]) || seg[i].est || seg[i].anchor || seg[i - 1].anchor ? null : distanceKm(seg[i - 1].lon, seg[i - 1].lat, seg[i].lon, seg[i].lat));
         for (let i = 0; i < step.length; i++) {
           if (step[i] == null) { j = i + 1; acc = 0; continue; }
           acc += step[i];
@@ -1658,6 +1812,7 @@
         if (km >= 0.5 && moving > 0) {
           drives.push({ start: seg[0].t, end: seg[seg.length - 1].t, km, ms: moving, avgKmh: km / (moving / 36e5), topKmh: top ? Math.min(top, 200) : null, est: seg.some((q) => q.est),
             from: { lat: seg[0].lat, lon: seg[0].lon }, to: { lat: seg[seg.length - 1].lat, lon: seg[seg.length - 1].lon } });
+          if (seg.some((q) => q.anchor)) drives[drives.length - 1].est = true;
         }
       }
       from = ei;
@@ -2464,7 +2619,7 @@
     encodeGame, decodeGame, parseGameLink, parseBackupText, makeBackup,
     liveBody, liveBodies, stampLiveChanges, buildLiveMsg, mergeLive, LiveCrypto, parseLiveParam,
     computeStats, formatFoundTime, formatDuration,
-    newId, sanitizeLoc, sanitizeInfo, fillFindInfo, archiveFind, setFindLocation, basePoints, routePoints, findGaps, withFills, decodePolyline, simplifyLine, makeFill, allGames, gameById, newGame, switchGame, deleteGame, renameGame, finishGame, resumeGame,
+    newId, sanitizeLoc, sanitizePlace, withAnchors, sanitizeInfo, fillFindInfo, archiveFind, movePin, resetPin, timeAtSpot, renumberFinds, setFindLocation, basePoints, routePoints, findGaps, withFills, decodePolyline, simplifyLine, makeFill, allGames, gameById, newGame, switchGame, deleteGame, renameGame, finishGame, resumeGame,
     addGames, addTrackPoint, distanceKm, analyzeTrip, buildTimeline, parseBackup, describeFinds, computeRecap, routeDistanceKm, formatDistance, formatHourRange, Geo,
     qrEncode: QR.encode, qrSvg: QR.toSvg, qrDecodeImage: QR.decodeImage, qrDecodeMatrix: QR.decodeMatrix, qrHomography: QR.homography,
   };
@@ -2493,6 +2648,7 @@
     import: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V4M7.5 8.5L12 4l4.5 4.5M5 19h14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
     link: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 14a4 4 0 005.7 0l3-3a4 4 0 00-5.7-5.7l-1 1M14 10a4 4 0 00-5.7 0l-3 3a4 4 0 005.7 5.7l1-1" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>',
     gear: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 2.8v2.4M12 18.8v2.4M2.8 12h2.4M18.8 12h2.4M5.5 5.5l1.7 1.7M16.8 16.8l1.7 1.7M5.5 18.5l1.7-1.7M16.8 7.2l1.7-1.7" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg>',
+    home: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11.5L12 5l8 6.5V20h-5v-5H9v5H4z" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round"/></svg>',
     restore: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12a8 8 0 108-8 8 8 0 00-5.7 2.3L4 8.6M4 4v4.6h4.6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
     trash: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4.5h6V7M6.5 7l1 13h9l1-13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>',
     star: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l2.7 5.6 6.1.9-4.4 4.3 1 6.1L12 17l-5.4 2.9 1-6.1L3.2 9.5l6.1-.9z" fill="currentColor"/></svg>',
@@ -3941,7 +4097,7 @@
     let watchId = null;
     let last = null;
     let pending = [];
-    let denied = false;
+    let denied = false, blockedTold = false;
     const supported = () => !!(navigator.geolocation && navigator.geolocation.watchPosition);
     const wanted = () => supported() && state.settings.location;
 
@@ -3976,6 +4132,10 @@
     }
     function onErr(e) {
       if (e && e.code === 1) {
+        if (pending.length && !blockedTold) {
+          blockedTold = true;
+          toast({ text: 'Location is blocked for this app, so this plate has no spot. Allow it in iPhone Settings › Privacy › Location Services.', duration: 7000 });
+        }
         denied = true;
         pending = [];
         state.ui.locGranted = false;
@@ -4004,10 +4164,29 @@
       waitFor(abbr, ts);
       return null;
     }
+    /** No recent reading: ask the iPhone for one right away (when you're standing still it sends few on its own).
+     *  If nothing comes within 30 seconds, use the last reading from the past 15 minutes, marked approximate. */
     function waitFor(abbr, ts) {
       pending.push({ abbr, ts });
-      setTimeout(() => { pending = pending.filter((p) => p.ts !== ts); }, 90000);
       start();
+      try {
+        navigator.geolocation.getCurrentPosition(onFix, onErr, { enableHighAccuracy: true, maximumAge: 10000, timeout: 25000 });
+      } catch (e) { /* ignore */ }
+      setTimeout(() => {
+        const still = pending.some((p) => p.ts === ts);
+        pending = pending.filter((p) => p.ts !== ts);
+        if (still) useLastKnown(abbr, ts);
+      }, 30000);
+    }
+    function useLastKnown(abbr, ts) {
+      if (!last || ts - last.t > 15 * 60000 || ts - last.t < -60000) return;
+      const next = setFindLocation(state, abbr, ts, Object.assign({}, last, { approx: true, spd: null, hd: null }));
+      if (next === state) return;
+      state = next;
+      const i = state.game.info[abbr];
+      if (i) { i.locWhen = 'lastKnown'; i.locAgeS = Math.round((ts - last.t) / 1000); }
+      commit();
+      try { MapView.refresh(); } catch (e) { /* ignore */ }
     }
 
     document.addEventListener('visibilitychange', () => {
@@ -4455,6 +4634,14 @@
           '<path d="M0 0c-2-6-11-10-11-18a11 11 0 0122 0c0 8-9 12-11 18z"/>' +
           '<text y="-14.5">' + (multi && !sel ? c.items.length : f.abbr) + '</text>' +
           '</g>';
+      });
+      const g0 = gameById(state, gameId);
+      [['from', 'end-start'], ['to', 'end-dest']].forEach(([k, cls]) => {
+        const pl = g0 && g0[k];
+        if (!pl) return;
+        const [wx, wy] = Geo.project(pl.lon, pl.lat);
+        html += '<g class="end-mark ' + cls + '" transform="translate(' + sx(wx).toFixed(1) + ' ' + sy(wy).toFixed(1) + ')"><circle r="10"/>' +
+          (k === 'from' ? '<path d="M-5 0.5L0 -4.5l5 5V5H-5z"/>' : '<path d="M-3.5 5.5V-5.5M-3.5 -5.5h7l-1.5 3 1.5 3h-7"/>') + '</g>';
       });
       const me = gameId === state.game.id && Loc.fresh();
       if (me) {
@@ -5072,6 +5259,8 @@
       const add = (lon, lat) => { x0 = Math.min(x0, lon); x1 = Math.max(x1, lon); y0 = Math.min(y0, lat); y1 = Math.max(y1, lat); };
       located.forEach((f) => add(f.loc.lon, f.loc.lat));
       recap.route.forEach((p) => add(p.lon, p.lat));
+      if (game.from) add(game.from.lon, game.from.lat);
+      if (game.to) add(game.to.lon, game.to.lat);
       if (x0 === Infinity) return [[-125, 24.5], [-66.5, 49.5]];
       const pad = 0.15;
       if (x1 - x0 < pad) { x0 -= pad; x1 += pad; }
@@ -5103,6 +5292,21 @@
       map.setFilter('found-states', ['in', ['get', 'code'], ['literal', Object.keys(game.found)]]);
       updateSel();
       updateMe();
+      updateEnds();
+    }
+    const endMarkers = {};
+    function updateEnds() {
+      ['from', 'to'].forEach((k) => {
+        const pl = game && game[k];
+        if (!pl || !map) { if (endMarkers[k]) { endMarkers[k].remove(); delete endMarkers[k]; } return; }
+        if (!endMarkers[k]) {
+          const el = document.createElement('div');
+          el.className = 'gl-end ' + (k === 'from' ? 'start' : 'dest');
+          el.innerHTML = k === 'from' ? ICON.home : ICON.flag;
+          el.title = (k === 'from' ? 'Trip start: ' : 'Destination: ') + (pl.name || '');
+          endMarkers[k] = new ml.Marker({ element: el }).setLngLat([pl.lon, pl.lat]).addTo(map);
+        } else endMarkers[k].setLngLat([pl.lon, pl.lat]);
+      });
     }
     function updateSel() {
       if (!map || !ready) return;
@@ -5706,6 +5910,287 @@
   };
 
   /** The map: the street map where possible, the built-in outline map otherwise. */
+  /* ---------- Moving a plate's pin ----------
+   * A street map with a pin fixed in the middle: drag the map until the pin sits where you
+   * saw the plate, then save. Works for any found plate, in this trip or a saved one. */
+  const PinPicker = (function () {
+    let el = null, map = null, mapFailed = false, styleKind = null;
+    let cur = null; // { gameId, abbr } for a plate, or { gameId, which: 'from' | 'to' } for the trip's ends
+    const q = (sel) => el.querySelector(sel);
+    const HOME = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11.5L12 5l8 6.5V20h-5v-5H9v5H4z" fill="currentColor"/></svg>';
+    const FLAG = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 21V4M6 4h11l-2 4 2 4H6" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+
+    function buildDom() {
+      el = document.createElement('div');
+      el.className = 'picker';
+      el.hidden = true;
+      el.setAttribute('role', 'dialog');
+      el.setAttribute('aria-modal', 'true');
+      el.innerHTML =
+        '<div class="picker-map" id="pickerMap"></div>' +
+        '<div class="picker-pin" aria-hidden="true"><span class="picker-pin-head"></span><span class="picker-pin-dot"></span></div>' +
+        '<div class="picker-top"><button type="button" class="picker-cancel">Cancel</button><h2 class="picker-title"></h2><span></span>' +
+          '<div class="picker-search"><input type="search" class="field" placeholder="Search for a town" autocomplete="off" autocorrect="off" autocapitalize="words" enterkeyhint="search"><ul class="picker-results" hidden></ul></div>' +
+        '</div>' +
+        '<p class="picker-hint">Drag the map to move the pin</p>' +
+        '<p class="picker-note" hidden></p>' +
+        '<div class="picker-card">' +
+          '<p class="picker-place"></p>' +
+          '<p class="picker-when"></p>' +
+          '<div class="picker-row">' +
+            '<button type="button" class="picker-sec picker-me">' + ICON.pin + '<span>My Location</span></button>' +
+            '<button type="button" class="picker-sec picker-gps" hidden>' + ICON.restore + '<span>GPS Spot</span></button>' +
+            '<button type="button" class="picker-sec picker-clear" hidden>' + ICON.trash + '<span>Remove</span></button>' +
+          '</div>' +
+          '<button type="button" class="picker-save">Save Location</button>' +
+        '</div>';
+      document.body.appendChild(el);
+      q('.picker-cancel').addEventListener('click', close);
+      q('.picker-save').addEventListener('click', save);
+      q('.picker-me').addEventListener('click', toMe);
+      q('.picker-gps').addEventListener('click', toGps);
+      q('.picker-clear').addEventListener('click', clearEnd);
+      const input = q('.picker-search input'), list = q('.picker-results');
+      input.addEventListener('input', () => showResults(input.value));
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); const f = list.querySelector('button'); if (f) f.click(); }
+      });
+      list.addEventListener('mousedown', (e) => e.preventDefault());
+      list.addEventListener('click', (e) => {
+        const btn = e.target.closest('button[data-i]');
+        if (!btn || !map) return;
+        const c = lastResults[+btn.dataset.i];
+        input.value = ''; list.hidden = true; input.blur();
+        map.flyTo({ center: [c.lon, c.lat], zoom: Math.max(map.getZoom(), 12), duration: reduceMotion() ? 0 : 900 });
+      });
+      el.addEventListener('keydown', (e) => { if (e.key === 'Escape') close(); });
+    }
+
+    let lastResults = [];
+    /** Towns from the map data built into the app, so search works with no signal. */
+    function showResults(text) {
+      const list = q('.picker-results');
+      const t = norm(text);
+      if (t.length < 2 || !Geo.ready()) { list.hidden = true; return; }
+      const scored = [];
+      for (const c of Geo.cities()) {
+        const n = norm(c.name);
+        const full = norm(c.name + ' ' + c.region);
+        let sc = n === t ? 0 : n.startsWith(t) ? 1 : full.startsWith(t) ? 1.5 : n.includes(t) ? 2 : -1;
+        if (sc < 0) continue;
+        scored.push([sc + c.rank * 0.1, c]);
+      }
+      scored.sort((x, y) => x[0] - y[0]);
+      lastResults = scored.slice(0, 6).map((x) => x[1]);
+      list.innerHTML = lastResults.length
+        ? lastResults.map((c, i) => '<li><button type="button" data-i="' + i + '"><b>' + esc(c.name.replace(/\s+/g, ' ')) + '</b>, ' + esc(c.region) + '</button></li>').join('')
+        : '<li class="none">No towns found. Drag the map instead.</li>';
+      list.hidden = false;
+    }
+
+    const center = () => (map ? map.getCenter() : null);
+    const isEnd = () => !!(cur && cur.which);
+    function showPlace() {
+      const c = center();
+      q('.picker-place').textContent = c ? placeLabel({ lat: c.lat, lon: c.lng }) || 'Here' : '';
+      const w = q('.picker-when');
+      const game = cur && gameById(state, cur.gameId);
+      if (isEnd()) { w.textContent = cur.which === 'from' ? 'Where your trip starts' : 'Where your trip ends'; w.classList.add('off'); return; }
+      if (!c || !game || !game.found[cur.abbr]) { w.textContent = ''; return; }
+      const ts = game.found[cur.abbr];
+      const hit = timeAtSpot(game, cur.abbr, c.lat, c.lng, ts);
+      const t = hit ? hit.t : ts;
+      const n = 1 + Object.entries(game.found).filter(([a, x]) => a !== cur.abbr && (x < t || (x === t && a < cur.abbr))).length;
+      const nth = n + (n % 100 >= 11 && n % 100 <= 13 ? 'th' : ['th', 'st', 'nd', 'rd'][n % 10] || 'th');
+      w.textContent = hit ? (hit.est ? 'About ' : 'Passed here ') + fmtWhenShort(t) + ' · ' + nth + ' plate'
+        : 'Not on your route, so the time stays ' + fmtWhenShort(t);
+      w.classList.toggle('off', !hit);
+    }
+    function note(text) { const n = q('.picker-note'); n.textContent = text || ''; n.hidden = !text; }
+
+    /** Where to start: the pin, or for a plate without one, where the trip was at that time. */
+    function startView(game, target) {
+      const route = routePoints(Object.assign({}, game, { from: null, to: null })).filter((p) => !p.anchor);
+      const me = Loc.last();
+      if (target.which) {
+        const pl = game[target.which];
+        if (pl) return { lng: pl.lon, lat: pl.lat, zoom: 12 };
+        const p = target.which === 'from' ? route[0] : route[route.length - 1];
+        if (p) return { lng: p.lon, lat: p.lat, zoom: 9 };
+        if (me) return { lng: me.lon, lat: me.lat, zoom: 10 };
+        return { lng: -96, lat: 38.5, zoom: 3 };
+      }
+      const l = game.locs[target.abbr];
+      if (l) return { lng: l.lon, lat: l.lat, zoom: 15 };
+      const ts = game.found[target.abbr];
+      let best = null;
+      route.forEach((p) => { if (!best || Math.abs(p.t - ts) < Math.abs(best.t - ts)) best = p; });
+      if (best) return { lng: best.lon, lat: best.lat, zoom: 12 };
+      if (me) return { lng: me.lon, lat: me.lat, zoom: 12 };
+      return { lng: -96, lat: 38.5, zoom: 3 };
+    }
+
+    async function ensureMap(view) {
+      if (map) {
+        const want = isDark() ? 'dark' : 'light';
+        if (want !== styleKind) { styleKind = want; map.setStyle(OFM_STYLE[want]); }
+        map.resize();
+        map.jumpTo({ center: [view.lng, view.lat], zoom: view.zoom, bearing: 0, pitch: 0 });
+        return true;
+      }
+      if (mapFailed || !webglOK()) return false;
+      let ml;
+      try { ml = await loadMapLibre(); } catch (e) { mapFailed = true; return false; }
+      styleKind = isDark() ? 'dark' : 'light';
+      try {
+        map = new ml.Map({
+          container: q('.picker-map'),
+          style: OFM_STYLE[styleKind],
+          center: [view.lng, view.lat], zoom: view.zoom,
+          attributionControl: { compact: true },
+          dragRotate: false, pitchWithRotate: false, maxPitch: 0,
+          fadeDuration: 150,
+        });
+      } catch (e) { mapFailed = true; return false; }
+      map.touchZoomRotate.disableRotation();
+      map.once('idle', () => { const a = el.querySelector('.maplibregl-ctrl-attrib'); if (a) a.classList.remove('maplibregl-compact-show'); });
+      map.on('movestart', () => el.classList.add('moving'));
+      map.on('moveend', () => { el.classList.remove('moving'); showPlace(); });
+      map.on('error', () => { if (!navigator.onLine) note('No street map here without signal. You can still place the pin, or use My Location.'); });
+      return true;
+    }
+
+    async function show(target) {
+      const game = gameById(state, target.gameId);
+      if (!game) return;
+      if (!target.which && !game.found[target.abbr]) return;
+      if (!el) buildDom();
+      cur = target;
+      const head = q('.picker-pin-head');
+      if (target.which) {
+        const pl = game[target.which];
+        q('.picker-title').textContent = target.which === 'from' ? 'Trip Start' : 'Destination';
+        head.innerHTML = '<b>' + (target.which === 'from' ? HOME : FLAG) + '</b>';
+        el.style.setProperty('--pin', target.which === 'from' ? 'var(--indigo)' : 'var(--red)');
+        q('.picker-gps').hidden = true;
+        q('.picker-clear').hidden = !pl;
+        q('.picker-save').textContent = 'Save ' + (target.which === 'from' ? 'Start' : 'Destination');
+        el.classList.add('ends');
+      } else {
+        const p = PLATE_BY_ABBR[target.abbr];
+        q('.picker-title').textContent = (game.locs[target.abbr] ? 'Move ' : 'Place ') + p.name;
+        head.innerHTML = '<b>' + target.abbr + '</b>';
+        el.style.setProperty('--pin', 'var(--r-' + regionOf(target.abbr) + ')');
+        const i = game.info[target.abbr] || {};
+        q('.picker-gps').hidden = !(isNum(i.gpsLat) && isNum(i.gpsLon) && game.locs[target.abbr] && game.locs[target.abbr].moved);
+        q('.picker-clear').hidden = true;
+        q('.picker-save').textContent = 'Save Location';
+        el.classList.remove('ends');
+      }
+      q('.picker-search input').value = '';
+      q('.picker-results').hidden = true;
+      note('');
+      el.hidden = false;
+      requestAnimationFrame(() => el.classList.add('open'));
+      const okMap = await ensureMap(startView(game, target));
+      if (!okMap) {
+        close();
+        const r = await showAlert({
+          title: 'Map Not Available',
+          message: 'The street map can’t load on this phone right now. You can use where you are now instead.',
+          buttons: [{ label: 'Cancel', style: 'cancel', value: false }, { label: 'Use My Location', style: 'preferred', value: true }],
+        });
+        if (r.value) hereNow(target);
+        return;
+      }
+      map.once('idle', showPlace);
+      showPlace();
+    }
+    const open = (gameId, abbr) => show({ gameId, abbr });
+    const openEnd = (gameId, which) => show({ gameId, which });
+
+    function close() {
+      if (!el || el.hidden) return;
+      el.classList.remove('open');
+      setTimeout(() => { el.hidden = true; }, 250);
+      cur = null;
+    }
+
+    function getMe() {
+      const f = Loc.fresh();
+      if (f) return Promise.resolve(f);
+      return new Promise((res) => {
+        if (!navigator.geolocation) { res({ err: 2 }); return; }
+        navigator.geolocation.getCurrentPosition((pos) => res({ lat: pos.coords.latitude, lon: pos.coords.longitude }), (e) => res({ err: e && e.code }), { enableHighAccuracy: true, maximumAge: 30000, timeout: 15000 });
+      });
+    }
+    async function toMe() {
+      note('Finding you…');
+      const me = await getMe();
+      if (me.err != null) { note(me.err === 1 ? 'Location is blocked for this app. Allow it in iPhone Settings › Privacy › Location Services.' : 'Couldn’t get a GPS fix. Try again in a moment.'); return; }
+      note('');
+      if (map) map.flyTo({ center: [me.lon, me.lat], zoom: Math.max(map.getZoom(), 15), duration: reduceMotion() ? 0 : 700 });
+    }
+    function toGps() {
+      const g = cur && gameById(state, cur.gameId);
+      const i = g && cur.abbr && g.info[cur.abbr];
+      if (i && isNum(i.gpsLat) && map) map.flyTo({ center: [i.gpsLon, i.gpsLat], zoom: Math.max(map.getZoom(), 15), duration: reduceMotion() ? 0 : 700 });
+    }
+
+    function finish(target, place, text) {
+      const game = gameById(state, target.gameId);
+      if (!game) return;
+      const before = snapshot();
+      if (!place(game)) return;
+      commit();
+      try { MapView.refresh(); } catch (e) { /* ignore */ }
+      try { Tabs.refresh(); } catch (e) { /* ignore */ }
+      if (game === state.game) GapFill.soon(1500);
+      const undo = () => { restoreSnap(before); commit(); try { MapView.refresh(); Tabs.refresh(); } catch (e) { /* ignore */ } };
+      toast({ text: text(game), duration: 5000, action: { label: 'Undo', undo: true, fn: undo } });
+    }
+    const placeName = (lat, lon) => {
+      const pl = placeOf({ lat, lon });
+      return pl && pl.city && pl.city.km < 25 ? pl.city.name.replace(/\s+/g, ' ') + ', ' + pl.city.region : placeLabel({ lat, lon }) || '';
+    };
+    function setEnd(g, which, lat, lon) {
+      const pl = sanitizePlace({ lat, lon, name: placeName(lat, lon) });
+      if (!pl) return false;
+      g[which] = pl;
+      renumberFinds(g);
+      return true;
+    }
+    const endText = (which) => (g) => (which === 'from' ? 'Trip start: ' : 'Destination: ') + ((g[which] && g[which].name) || 'saved');
+    function save() {
+      if (!cur || !map) return;
+      const target = cur, c = center();
+      close();
+      if (target.which) { finish(target, (g) => setEnd(g, target.which, c.lat, c.lng), endText(target.which)); return; }
+      const { abbr } = target;
+      const game = gameById(state, target.gameId), i = game && game.info[abbr];
+      const backToGps = i && isNum(i.gpsLat) && distanceKm(c.lng, c.lat, i.gpsLon, i.gpsLat) < 0.005;
+      finish(target, (g) => (backToGps ? resetPin(g, abbr) : movePin(g, abbr, c.lat, c.lng, Date.now())), (g) => {
+        const iNow = g.info[abbr] || {};
+        return PLATE_BY_ABBR[abbr].name + '’s pin moved' + ((iNow.timeFrom || '').startsWith('route') ? ' · now ' + fmtWhenShort(g.found[abbr]) : '');
+      });
+    }
+    function clearEnd() {
+      if (!cur || !cur.which) return;
+      const target = cur;
+      close();
+      finish(target, (g) => { if (!g[target.which]) return false; g[target.which] = null; renumberFinds(g); return true; },
+        () => (target.which === 'from' ? 'Trip start removed' : 'Destination removed'));
+    }
+    async function hereNow(target) {
+      const me = await getMe();
+      if (me.err != null) { toast({ text: 'Couldn’t get your location.', duration: 3000 }); return; }
+      if (target.which) finish(target, (g) => setEnd(g, target.which, me.lat, me.lon), endText(target.which));
+      else finish(target, (g) => movePin(g, target.abbr, me.lat, me.lon, Date.now()), () => PLATE_BY_ABBR[target.abbr].name + '’s pin moved');
+    }
+
+    return { open, openEnd, close, isOpen: () => !!(el && !el.hidden) };
+  })();
+
   const MapView = {
     async open(opts) {
       if (Sheet.isOpen() && docEl.classList.contains('tab-map')) Sheet.close();
@@ -5812,8 +6297,9 @@
             badgesHTML(findBadges(recap, f)) +
           '</div>' +
           (f.loc ? miniMapHTML(game, recap, { focus: f.loc, abbr }) : '') +
+          group(cell({ action: 'movePin', icon: 'pin', color: 'var(--accent)', label: f.loc ? 'Move Pin' : 'Add Location', value: f.loc && f.loc.moved ? 'Moved' : null, chevron: true }), null,
+            !f.loc ? (state.settings.location ? 'The phone couldn’t get a GPS fix in time for this one. You can place it on the map.' : 'Turn on location in More › Settings to save where you spot plates, or place this one on the map.') : null) +
           (facts ? '<div class="cell-group facts">' + facts + '</div>' : '') +
-          (!f.loc ? '<p class="group-footer">' + (state.settings.location ? 'The phone couldn’t get a GPS fix in time for this one.' : 'Turn on location in More › Settings to save where you spot plates.') + '</p>' : '') +
           '<h3 class="group-header">Spotted By</h3>' +
           '<div class="cell-group pad">' +
             '<input class="field" id="spotBy" type="text" maxlength="30" placeholder="Who saw it first?" autocapitalize="words" autocomplete="off" autocorrect="off" enterkeyhint="done" value="' + esc(note.by || '') + '">' +
@@ -5841,6 +6327,7 @@
       },
       actions: {
         openMap: (el) => MapView.open({ gameId, abbr: el.dataset.abbr || abbr }),
+        movePin: () => PinPicker.open(gameId, abbr),
         pickSpotter: (el) => {
           const input = document.getElementById('spotBy');
           input.value = el.dataset.name;
@@ -5950,6 +6437,7 @@
             '<p class="eyebrow">' + esc(status) + '</p>' +
             '<h2>' + esc(game.name || 'Road Trip') + '</h2>' +
             '<p class="recap-dates">' + esc(fmtDateRange(r.startedAt, game.endedAt || (r.last && r.last.ts))) + '</p>' +
+            (game.from || game.to ? '<p class="recap-dates">' + esc([game.from && game.from.name, game.to && game.to.name].map((x) => x || '…').join(' → ')) + '</p>' : '') +
             '<div class="recap-ring"><svg class="big-ring" viewBox="0 0 120 120" aria-hidden="true"><circle cx="60" cy="60" r="52" class="ring-track"/>' +
               '<circle cx="60" cy="60" r="52" class="ring-fill" style="stroke-dasharray:' + c.toFixed(2) + ';stroke-dashoffset:' + (c * (1 - r.found / TOTAL)).toFixed(2) + '"/></svg>' +
               '<div class="stats-hero-text"><strong>' + r.found + '</strong><span>of ' + TOTAL + '</span></div></div>' +
@@ -6280,6 +6768,10 @@
           '</div>' +
         '</div>' +
         group(
+          cell({ action: 'tripFrom', icon: 'home', color: 'var(--indigo)', label: 'Trip Start', value: g.from ? g.from.name || 'Set' : 'Add', chevron: true }) +
+          cell({ action: 'tripTo', icon: 'flag', color: 'var(--red)', label: 'Destination', value: g.to ? g.to.name || 'Set' : 'Add', chevron: true }),
+          'Route', 'Your drive from the start to your first plate, and to the destination once you finish, count toward the trip.') +
+        group(
           (g.sync
             ? cell({ action: 'live', icon: 'live', color: 'var(--green)', label: 'Live Trip', value: Live.shortStatus(), chevron: true, cls: 'live-cell live-' + Live.info().status })
             : cell({ action: 'goLive', icon: 'live', color: 'var(--gray)', label: 'Make This Trip Live', value: 'Off', chevron: true })) +
@@ -6304,6 +6796,8 @@
         finishFlow();
       },
       resume: () => { state = resumeGame(state, state.game.id); commit(); toast({ text: 'Trip resumed', icon: 'check' }); },
+      tripFrom: () => PinPicker.openEnd(state.game.id, 'from'),
+      tripTo: () => PinPicker.openEnd(state.game.id, 'to'),
       newGame: newGameFlow,
       game: (el) => Sheet.push(gamePage(el.dataset.id)),
     },

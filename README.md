@@ -54,6 +54,11 @@ Every find keeps a record (`game.info[plate]`) so new details can be shown later
 
 Plates found before 1.7.9 get the second group filled in once, marked `later: 1`. Removing a plate keeps the sighting in `game.past[plate]` (the last 5). Records are stored on the phone and in backups; they aren't sent in share links or live-trip messages.
 
+## Moving pins, trip start and destination
+
+- **Move Pin** (on a plate's page) opens a street map with the pin fixed in the middle. Saving puts the pin there and sets the plate's time to when the recorded route passed that spot (within 2 km of the route; otherwise the time stays). Every plate's number, previous plate and distance so far are worked out again. The phone's GPS spot and the original time stay in the plate's record, and **GPS Spot** puts both back.
+- **Trip Start** and **Destination** (Trips tab) join the route: the drive from the start to the first recorded point, and from the last point to the destination once the trip is finished, are filled in along roads and count toward distance. Both sync in live trips.
+
 ## Live trips
 
 - Sharing a trip (Share Game, or Trips › Make This Trip Live) gives it a private channel. The link and QR code carry `&live=<topic>.<key>`; anyone who imports or merges it joins, and every find, un-find, rename or finish reaches the other phones within about a second.

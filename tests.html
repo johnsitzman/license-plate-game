@@ -970,6 +970,115 @@
       eq(r.past.TX[0].info.how, 'tap');
     });
 
+    check('moving a pin keeps the GPS spot, and can go back to it', () => {
+      const g = C.sanitizeGame({ id: 'g1', found: { TX: 1.7e12 }, locs: { TX: { lat: 32.78, lon: -96.8, acc: 40 } }, info: { TX: { how: 'tap' } } });
+      C.fillFindInfo(g);
+      ok(C.movePin(g, 'TX', 29.76, -95.37, 1.8e12));
+      eq(g.locs.TX, { lat: 29.76, lon: -95.37, moved: true });
+      eq(g.info.TX.gpsLat, 32.78); eq(g.info.TX.gpsAcc, 40); eq(g.info.TX.pinMoves, 1);
+      C.fillFindInfo(g);
+      ok(/Houston|Pasadena|Sugar/.test(g.info.TX.town) || g.info.TX.townKm < 60, 'town worked out for the new spot: ' + g.info.TX.town);
+      C.movePin(g, 'TX', 30, -95, 1.9e12);
+      eq(g.info.TX.gpsLat, 32.78, 'the first GPS spot is kept');
+      eq(g.info.TX.pinMoves, 2);
+      eq(C.sanitizeGame(JSON.parse(JSON.stringify(g))).locs.TX.moved, true, 'survives save/load');
+      ok(C.resetPin(g, 'TX'));
+      eq(g.locs.TX, { lat: 32.78, lon: -96.8, acc: 40 });
+      ok(!C.movePin(g, 'OH', 40, -83, 1), 'only found plates');
+      ok(!C.movePin(g, 'TX', 95, 0, 1), 'bad spots refused');
+    });
+    check('a moved pin syncs to other phones in a live trip', () => {
+      const g = C.sanitizeGame({ id: 'g1', found: { TX: 1.7e12 }, locs: { TX: { lat: 32.78, lon: -96.8 } } });
+      const before = C.liveBodies(g);
+      C.movePin(g, 'TX', 29.76, -95.37, 1.8e12);
+      ok(C.stampLiveChanges(g, before, 1.8e12));
+      const other = C.sanitizeGame({ id: 'g1', found: { TX: 1.7e12 }, locs: { TX: { lat: 32.78, lon: -96.8 } }, mt: { TX: 1.7e12 } });
+      const r = C.mergeLive(other, C.buildLiveMsg(g, 'devA', 'A', 1.8e12)).game;
+      eq(r.locs.TX.lat, 29.76);
+    });
+
+
+    group('Moving pins re-times plates; trip start and destination');
+    // A drive due south along I-75 from Macon (32.84) to Valdosta (30.83), one GPS point every 6 minutes, 9:00 to 11:00.
+    const T9 = new Date(2026, 6, 4, 9, 0, 0).getTime();
+    const southTrack = () => Array.from({ length: 21 }, (_, k) => [T9 + k * 6 * 60000, +(32.84 - k * 0.1005).toFixed(4), -83.65]);
+    check('moving a pin sets its time to when the route passed there, and every plate is renumbered', () => {
+      const g = C.sanitizeGame({ id: 'g1', startedAt: T9, track: southTrack(),
+        found: { GA: T9 + 10 * 60000, FL: T9 + 100 * 60000, AL: T9 + 110 * 60000 },
+        locs: { GA: { lat: 32.67, lon: -83.65 }, FL: { lat: 31.17, lon: -83.65 }, AL: { lat: 31.0, lon: -83.65 } } });
+      C.fillFindInfo(g);
+      eq([g.info.GA.n, g.info.FL.n, g.info.AL.n], [1, 2, 3]);
+      // The AL plate was really seen near Tifton (31.45), i.e. about 1:23 after 9:00, before FL.
+      ok(C.movePin(g, 'AL', 31.45, -83.651, 2e12));
+      const mins = (g.found.AL - T9) / 60000;
+      ok(mins > 80 && mins < 86, 'passed Tifton about 83 minutes in: ' + mins);
+      eq(g.info.AL.origAt, T9 + 110 * 60000, 'original time kept');
+      eq(g.info.AL.timeFrom, 'route');
+      eq([g.info.GA.n, g.info.AL.n, g.info.FL.n], [1, 2, 3], 'Alabama is now 2nd, Florida 3rd');
+      eq(g.info.FL.prev, 'AL');
+      ok(g.info.AL.kmSoFar < g.info.FL.kmSoFar, 'distance so far follows');
+      // Back to the GPS spot restores the time too.
+      ok(C.resetPin(g, 'AL'));
+      eq(g.found.AL, T9 + 110 * 60000);
+      eq(g.info.AL.n, 3);
+    });
+    check('a spot far from the route keeps the time', () => {
+      const g = C.sanitizeGame({ id: 'g1', track: southTrack(), found: { GA: T9 + 10 * 60000 }, locs: { GA: { lat: 32.67, lon: -83.65 } } });
+      C.movePin(g, 'GA', 32.0, -84.6, 2e12);
+      eq(g.found.GA, T9 + 10 * 60000);
+      eq(g.info.GA.timeFrom, 'kept');
+    });
+    check('with no route recorded, the time stays', () => {
+      eq(C.timeAtSpot(C.sanitizeGame({ id: 'g1', found: { GA: T9 } }), 'GA', 32, -83, T9), null);
+    });
+    check('a re-timed plate syncs to the other phone, even though its time is now later', () => {
+      const mine = C.sanitizeGame({ id: 'g1', track: southTrack(), found: { GA: T9 + 10 * 60000 }, locs: { GA: { lat: 32.67, lon: -83.65 } }, mt: { GA: T9 + 10 * 60000 } });
+      const theirs = C.sanitizeGame(JSON.parse(JSON.stringify(mine)));
+      const before = C.liveBodies(mine);
+      C.movePin(mine, 'GA', 31.45, -83.651, 2e12);
+      C.stampLiveChanges(mine, before, 2e12);
+      ok(mine.found.GA > theirs.found.GA);
+      const r = C.mergeLive(theirs, C.buildLiveMsg(mine, 'devA', 'A', 2e12)).game;
+      eq(r.found.GA, mine.found.GA);
+      eq(r.locs.GA.moved, true);
+      // And the phone that moved it doesn't take the old time back.
+      const back = C.mergeLive(mine, C.buildLiveMsg(theirs, 'devB', 'B', 2e12 + 1)).game;
+      eq(back.found.GA, mine.found.GA);
+    });
+    check('the trip start joins the route before the first point; the destination once the trip is finished', () => {
+      const g = C.sanitizeGame({ id: 'g1', track: southTrack(), from: { lat: 33.749, lon: -84.388, name: 'Atlanta, GA' }, to: { lat: 28.538, lon: -81.379, name: 'Orlando, FL' } });
+      eq(g.from.name, 'Atlanta, GA');
+      let pts = C.routePoints(g);
+      eq(pts[0].anchor, 'start');
+      ok(pts[0].t < T9, 'starts before the first point');
+      ok(pts[pts.length - 1].anchor !== 'end', 'no destination while the trip is under way');
+      const gaps = C.findGaps(g);
+      ok(gaps.some((x) => x.anchor && /^S33\.749,-84\.388_/.test(x.key)), 'the drive from the start gets filled along roads');
+      g.endedAt = T9 + 3 * 36e5;
+      pts = C.routePoints(g);
+      eq(pts[pts.length - 1].anchor, 'end');
+      ok(C.findGaps(g).some((x) => /_E28\.538,-81\.379$/.test(x.key)));
+      const plain = C.routeDistanceKm(C.routePoints(Object.assign({}, g, { from: null, to: null })));
+      ok(C.routeDistanceKm(pts) > plain + 300, 'distance includes the drive from Atlanta and on to Orlando');
+      const fills = { ['S33.749,-84.388_' + T9]: { p: [33.749, -84.388, 32.84, -83.65], km: 135, s: 5400 } };
+      const kept = C.sanitizeGame(Object.assign({}, g, { fills }));
+      eq(Object.keys(kept.fills).length, 1, 'start fills survive save/load');
+      eq(C.routePoints(kept)[0].t, T9 - 5400000, 'the start time comes from the road route');
+      const a = C.analyzeTrip(kept);
+      ok(a.topKmh == null || a.topKmh < 140, 'estimated stretches never set the top speed');
+    });
+    check('start and destination sync between phones', () => {
+      const a = C.sanitizeGame({ id: 'g1', found: { TX: T9 } });
+      const b = C.sanitizeGame({ id: 'g1', found: { TX: T9 } });
+      const known = C.liveBodies(a);
+      a.from = { lat: 33.749, lon: -84.388, name: 'Atlanta, GA' };
+      ok(C.stampLiveChanges(a, known, T9 + 1000));
+      const r = C.mergeLive(b, C.buildLiveMsg(a, 'devA', 'A', T9 + 1000)).game;
+      eq(r.from, a.from);
+      eq(r.to, null);
+      eq(C.sanitizeGame({ from: { lat: 999, lon: 0 } }).from, null, 'bad places dropped');
+    });
+
     const summary = document.getElementById('summary');
     summary.textContent = results.failed ? results.failed + ' failed, ' + results.passed + ' passed' : 'All ' + results.passed + ' tests passed';
     summary.className = results.failed ? 'fail' : 'pass';
