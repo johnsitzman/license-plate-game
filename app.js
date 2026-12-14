@@ -15,7 +15,7 @@
    * 1. CORE
    * ===================================================================== */
 
-  const APP_VERSION = '1.7.6';
+  const APP_VERSION = '1.7.8';
   const SCHEMA_VERSION = 2;
   const STORAGE_KEY = 'plateSpotter.state';
   const MILESTONES = [10, 25, 50];
@@ -3283,8 +3283,6 @@
       const safeTop = parseFloat(getComputedStyle(docEl).getPropertyValue('--safe-t')) || 0;
       const titleBottom = $('hero').offsetTop + largeTitle.offsetTop + largeTitle.offsetHeight;
       docEl.classList.toggle('title-collapsed', docEl.dataset.tab === 'plates' && y + safeTop + 44 > titleBottom - 6);
-      // iOS-style stretch when pulling down past the top.
-      largeTitle.style.transform = y < 0 ? 'scale(' + (1 + Math.min(-y, 90) / 600) + ')' : '';
       fitPanel();
     });
   }

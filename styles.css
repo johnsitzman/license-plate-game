@@ -1989,3 +1989,10 @@ html[data-tab="plates"]:not(.title-collapsed) .navbar { visibility: hidden; back
 @media (display-mode: standalone) { :root { --top-gap: 22px; } }
 .hero { padding-top: calc(12px + var(--top-gap)); }
 .page-title { padding-top: calc(6px + var(--top-gap)); }
+
+/* 1.7.8: tiles are license-plate shaped (2:1, like a 12" × 6" plate), two to a row. */
+.tile-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.row { height: auto; aspect-ratio: 2 / 1; min-height: 76px; }
+@media (max-width: 350px) { .tile-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; } .row { padding: 10px; } }
+@media (min-width: 560px) { .tile-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@media (min-width: 820px) { .tile-grid { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
