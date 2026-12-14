@@ -15,7 +15,7 @@
    * 1. CORE
    * ===================================================================== */
 
-  const APP_VERSION = '1.7.8';
+  const APP_VERSION = '1.7.9';
   const SCHEMA_VERSION = 2;
   const STORAGE_KEY = 'plateSpotter.state';
   const MILESTONES = [10, 25, 50];
@@ -371,7 +371,7 @@
   }
 
   function emptyGame() {
-    return { id: '', name: '', createdAt: null, startedAt: null, endedAt: null, found: {}, locs: {}, notes: {}, track: [], fills: {}, sync: null, mt: {}, nmt: null, emt: null };
+    return { id: '', name: '', createdAt: null, startedAt: null, endedAt: null, found: {}, locs: {}, notes: {}, info: {}, past: {}, track: [], fills: {}, sync: null, mt: {}, nmt: null, emt: null };
   }
 
   function defaultState() {
@@ -399,6 +399,42 @@
     if (isNum(l.hd) && l.hd >= 0 && l.hd <= 360) out.hd = Math.round(l.hd);
     if (l.approx) out.approx = true;
     return out;
+  }
+
+  /** A find's record: everything known about the moment it was found. Any simple field is kept,
+   *  so fields added by later versions survive older code and backups. */
+  function sanitizeInfo(o) {
+    if (!o || typeof o !== 'object' || Array.isArray(o)) return null;
+    const out = {};
+    let n = 0;
+    for (const [k, v] of Object.entries(o)) {
+      if (n >= 60 || !/^[a-zA-Z][a-zA-Z0-9]{0,15}$/.test(k)) continue;
+      if (isNum(v) || typeof v === 'boolean') out[k] = v;
+      else if (typeof v === 'string') out[k] = v.slice(0, 120);
+      else if (v === null) out[k] = null;
+      else continue;
+      n++;
+    }
+    return n ? out : null;
+  }
+  const MAX_PAST = 5;
+  /** Earlier sightings of a plate that were later removed, kept so nothing is lost. */
+  function sanitizePast(list) {
+    if (!Array.isArray(list)) return null;
+    const out = [];
+    list.forEach((x) => {
+      if (!x || typeof x !== 'object' || !isTs(x.ts)) return;
+      const r = { ts: x.ts };
+      if (isTs(x.gone)) r.gone = x.gone;
+      const l = sanitizeLoc(x.loc); if (l) r.loc = l;
+      if (x.note && typeof x.note === 'object') {
+        const by = typeof x.note.by === 'string' ? x.note.by.trim().slice(0, 30) : '', text = typeof x.note.text === 'string' ? x.note.text.trim().slice(0, 300) : '';
+        if (by || text) r.note = Object.assign(by ? { by } : {}, text ? { text } : {});
+      }
+      const i = sanitizeInfo(x.info); if (i) r.info = i;
+      out.push(r);
+    });
+    return out.length ? out.slice(-MAX_PAST) : null;
   }
 
   /** Accepts anything; returns a valid game object, dropping what doesn't make sense. */
@@ -432,6 +468,12 @@
         const text = typeof n.text === 'string' ? n.text.trim().slice(0, 300) : '';
         if (by || text) out.notes[a] = Object.assign(by ? { by } : {}, text ? { text } : {});
       }
+    }
+    if (g.info && typeof g.info === 'object') {
+      for (const [a, o] of Object.entries(g.info)) { const c = out.found[a] && sanitizeInfo(o); if (c) out.info[a] = c; }
+    }
+    if (g.past && typeof g.past === 'object') {
+      for (const [a, list] of Object.entries(g.past)) { const c = PLATE_BY_ABBR[a] && sanitizePast(list); if (c) out.past[a] = c; }
     }
     if (Array.isArray(g.track)) {
       out.track = g.track.filter((p) => Array.isArray(p) && isTs(p[0]) && isNum(p[1]) && isNum(p[2]) &&
@@ -574,10 +616,22 @@
   function markNotFound(state, abbr) {
     if (!state.game.found[abbr]) return state;
     const next = clone(state);
+    archiveFind(next.game, abbr, Date.now());
     delete next.game.found[abbr];
     delete next.game.locs[abbr];
     delete next.game.notes[abbr];
+    delete next.game.info[abbr];
     return next;
+  }
+
+  /** Keeps a removed sighting (when, where, who, its record) in the plate's history. */
+  function archiveFind(g, abbr, now) {
+    if (!g.found[abbr]) return;
+    const r = { ts: g.found[abbr], gone: now };
+    if (g.locs[abbr]) r.loc = g.locs[abbr];
+    if (g.notes[abbr]) r.note = g.notes[abbr];
+    if (g.info[abbr]) r.info = g.info[abbr];
+    g.past[abbr] = (g.past[abbr] || []).concat(r).slice(-MAX_PAST);
   }
 
   /** Attaches a location to a find, only if that exact find still exists. */
@@ -943,7 +997,8 @@
     let behind = false;
     if (!m || m.v !== 1 || !m.p || typeof m.p !== 'object') return { game: g, changes, behind: false };
     const setFrom = (a, r) => {
-      if (!r[0]) { delete g.found[a]; delete g.locs[a]; delete g.notes[a]; return; }
+      if (!r[0]) { archiveFind(g, a, Date.now()); delete g.found[a]; delete g.locs[a]; delete g.notes[a]; delete g.info[a]; return; }
+      if (g.found[a] && g.found[a] !== r[0]) { archiveFind(g, a, Date.now()); delete g.info[a]; } // a different sighting replaces ours
       g.found[a] = r[0];
       const l = isNum(r[2]) && isNum(r[3]) ? sanitizeLoc({ lat: r[2], lon: r[3] }) : null;
       if (l) g.locs[a] = l; else delete g.locs[a];
@@ -1295,6 +1350,65 @@
       prev = item;
       return item;
     });
+  }
+
+  const pad2 = (v) => String(v).padStart(2, '0');
+  /** Fills in each find's record with what can be worked out from the trip: its number, day,
+   *  the plate before it, how far you'd driven, and where you were. A detail is worked out
+   *  once and then kept, so it stays as it was at the time even if the trip changes later.
+   *  Returns true if anything was added. */
+  function fillFindInfo(game) {
+    const abbrs = Object.keys(game.found);
+    const needs = (a) => {
+      const i = game.info[a];
+      return !i || !('n' in i) || (game.locs[a] && !i.geo && Geo.ready());
+    };
+    if (!abbrs.some(needs)) return false;
+    const finds = describeFinds(game);
+    let cum = null;
+    const kmAt = (ts) => {
+      if (!cum) {
+        cum = [];
+        let km = 0, prev = null;
+        routePoints(game).forEach((p) => { if (prev) km += distanceKm(prev.lon, prev.lat, p.lon, p.lat); cum.push([p.t, km]); prev = p; });
+      }
+      let best = null;
+      for (const [t, km] of cum) { if (t > ts) break; best = km; }
+      return best;
+    };
+    let changed = false;
+    finds.forEach((f) => {
+      if (!needs(f.abbr)) return;
+      const i = Object.assign({}, game.info[f.abbr]);
+      if (!('n' in i)) {
+        if (!i.how) i.later = 1; // worked out after the fact, for plates found before records were kept
+        const d = new Date(f.ts);
+        i.n = f.n;
+        i.day = f.day;
+        i.of = TOTAL;
+        if (f.prev) { i.prev = f.prev; i.gapS = Math.round(f.gapMs / 1000); }
+        i.local = d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate()) + ' ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+        i.wd = d.toLocaleDateString('en-US', { weekday: 'long' });
+        if (game.name && !('trip' in i)) i.trip = game.name;
+        const km = kmAt(f.ts);
+        if (km != null) i.kmSoFar = round(km, 2);
+        if (game.startedAt && f.ts >= game.startedAt) i.sinceStartS = Math.round((f.ts - game.startedAt) / 1000);
+      }
+      if (f.loc && !i.geo && Geo.ready()) {
+        i.geo = 1;
+        i.inState = f.where || '';
+        i.inHome = !!f.inHome;
+        if (f.homeKm != null) i.homeKm = round(f.homeKm, 1);
+        if (f.near) {
+          i.town = f.near.name;
+          if (f.near.region) i.townState = f.near.region;
+          if (isNum(f.near.km)) i.townKm = round(f.near.km, 1);
+        }
+      }
+      game.info[f.abbr] = i;
+      changed = true;
+    });
+    return changed;
   }
 
   /** Recorded GPS points plus each find's location, in time order. */
@@ -2350,7 +2464,7 @@
     encodeGame, decodeGame, parseGameLink, parseBackupText, makeBackup,
     liveBody, liveBodies, stampLiveChanges, buildLiveMsg, mergeLive, LiveCrypto, parseLiveParam,
     computeStats, formatFoundTime, formatDuration,
-    newId, sanitizeLoc, setFindLocation, basePoints, routePoints, findGaps, withFills, decodePolyline, simplifyLine, makeFill, allGames, gameById, newGame, switchGame, deleteGame, renameGame, finishGame, resumeGame,
+    newId, sanitizeLoc, sanitizeInfo, fillFindInfo, archiveFind, setFindLocation, basePoints, routePoints, findGaps, withFills, decodePolyline, simplifyLine, makeFill, allGames, gameById, newGame, switchGame, deleteGame, renameGame, finishGame, resumeGame,
     addGames, addTrackPoint, distanceKm, analyzeTrip, buildTimeline, parseBackup, describeFinds, computeRecap, routeDistanceKm, formatDistance, formatHourRange, Geo,
     qrEncode: QR.encode, qrSvg: QR.toSvg, qrDecodeImage: QR.decodeImage, qrDecodeMatrix: QR.decodeMatrix, qrHomography: QR.homography,
   };
@@ -2414,6 +2528,7 @@
   let query = '';
 
   function commit(opts) {
+    try { fillFindInfo(state.game); } catch (e) { /* never block a save */ }
     try { Live.beforeSave(); } catch (e) { /* set up later in the file */ }
     if (!saveState(storage, state) && !saveWarned) {
       saveWarned = true;
@@ -3038,7 +3153,33 @@
     if (r.value && name) { state.settings.liveName = name; commit(); toast({ text: 'Hi, ' + name + '!', icon: 'check', duration: 2500 }); }
   }
 
-  function findPlate(abbr) {
+  /** What's only knowable at the moment of a find: how it was entered, by whom, on which phone, and the GPS fix. */
+  function captureFind(abbr, now, how, typed, loc) {
+    const g = state.game, i = { how: how || 'tap', at: now, v: APP_VERSION, tz: -new Date(now).getTimezoneOffset() };
+    try { i.zone = Intl.DateTimeFormat().resolvedOptions().timeZone; } catch (e) { /* ignore */ }
+    if (typed) i.typed = String(typed).trim().slice(0, 40);
+    const me = myName();
+    if (me) i.tapBy = me;
+    try { i.dev = Live.device(); } catch (e) { /* ignore */ }
+    i.online = navigator.onLine !== false;
+    i.homeApp = navigator.standalone === true || !!(root.matchMedia && root.matchMedia('(display-mode: standalone)').matches);
+    if (g.sync) i.live = true;
+    if (g.name) i.trip = g.name;
+    i.locOn = !!(state.settings.location && state.ui.locGranted);
+    const last = Loc.last();
+    if (loc) {
+      i.locWhen = 'now';
+      if (isNum(loc.t)) i.fixAgeS = Math.round((now - loc.t) / 1000);
+      if (isNum(loc.aa)) i.altAcc = Math.round(loc.aa);
+    } else if (last) {
+      i.lastFixAgeS = Math.round((now - last.t) / 1000);
+    }
+    i.screen = document.visibilityState || '';
+    i.view = state.ui.view || '';
+    return i;
+  }
+
+  function findPlate(abbr, how, typed) {
     const p = PLATE_BY_ABBR[abbr];
     if (state.game.found[abbr]) return false;
     const before = snapshot();
@@ -3046,7 +3187,11 @@
     const now = Date.now();
     const wasEnded = !!state.game.endedAt;
     if (leavesView(abbr, true)) ghostTile(rowEls.get(abbr), true);
-    state = markFound(state, abbr, now, Loc.forFind(abbr, now));
+    const loc = Loc.forFind(abbr, now);
+    const info = captureFind(abbr, now, how, typed, loc);
+    state = markFound(state, abbr, now, loc);
+    state.game.info[abbr] = Object.assign(info, { locWhen: loc ? 'now' : Loc.wanted() && state.ui.locAsked ? 'waiting' : 'off' });
+    if (wasEnded) info.resumed = true;
     // Whoever taps it gets the credit; it can be changed on the plate's page.
     const me = myName();
     if (me) state.game.notes[abbr] = Object.assign({}, state.game.notes[abbr], { by: me });
@@ -3097,7 +3242,7 @@
     if (!li) return;
     const abbr = li.dataset.abbr;
     if (press && press.fired && press.abbr === abbr) { press = null; return; }
-    if (state.game.found[abbr]) { hidePanel(); openDetail(state.game.id, abbr); } else findPlate(abbr);
+    if (state.game.found[abbr]) { hidePanel(); openDetail(state.game.id, abbr); } else findPlate(abbr, 'tap');
   }
   async function confirmRemove(abbr) {
     const p = PLATE_BY_ABBR[abbr];
@@ -3225,10 +3370,10 @@
 
   form.addEventListener('submit', (e) => {
     e.preventDefault();
-    if (activeIndex >= 0 && panelItems[activeIndex]) { addFromQuickAdd(panelItems[activeIndex]); return; }
+    if (activeIndex >= 0 && panelItems[activeIndex]) { addFromQuickAdd(panelItems[activeIndex], 'pick'); return; }
     const r = resolveInput(input.value);
     if (r.kind === 'empty') { input.focus(); return; }
-    if (r.kind === 'match') { addFromQuickAdd(r.abbr); return; }
+    if (r.kind === 'match') { addFromQuickAdd(r.abbr, 'typed'); return; }
     if (r.kind === 'ambiguous') {
       const wa = r.abbrs.length === 2 && r.abbrs.includes('WA') && r.abbrs.includes('DC');
       showSuggestions(r.abbrs, wa ? 'Washington state or DC?' : r.abbrs.length === 1 ? 'Did you mean…' : 'Which one did you mean?');
@@ -3243,11 +3388,12 @@
   panel.addEventListener('mousedown', (e) => e.preventDefault());
   panel.addEventListener('click', (e) => {
     const li = e.target.closest('.sug');
-    if (li) addFromQuickAdd(li.dataset.abbr);
+    if (li) addFromQuickAdd(li.dataset.abbr, 'pick');
   });
 
-  function addFromQuickAdd(abbr) {
+  function addFromQuickAdd(abbr, how) {
     const p = PLATE_BY_ABBR[abbr];
+    const typed = input.value;
     input.value = '';
     hidePanel();
     if (document.activeElement !== input) input.focus({ preventScroll: true });
@@ -3258,7 +3404,7 @@
     }
     query = '';
     clearBtn.hidden = true;
-    findPlate(abbr);
+    findPlate(abbr, how || 'typed', typed);
   }
 
   clearBtn.addEventListener('mousedown', (e) => e.preventDefault());
@@ -3801,7 +3947,7 @@
 
     function toLoc(pos) {
       const c = pos.coords;
-      return { lat: c.latitude, lon: c.longitude, acc: c.accuracy, alt: c.altitude, spd: c.speed, hd: c.heading, t: Date.now() };
+      return { lat: c.latitude, lon: c.longitude, acc: c.accuracy, alt: c.altitude, aa: c.altitudeAccuracy, spd: c.speed, hd: c.heading, t: Date.now(), ft: pos.timestamp };
     }
     function onFix(pos) {
       const l = toLoc(pos);
@@ -3814,7 +3960,11 @@
         let changed = false;
         waiting.forEach(({ abbr, ts }) => {
           const next = setFindLocation(state, abbr, ts, l);
-          if (next !== state) { state = next; changed = true; }
+          if (next !== state) {
+            state = next; changed = true;
+            const i = state.game.info[abbr];
+            if (i) { i.locWhen = 'later'; i.locLagS = Math.round((l.t - ts) / 1000); if (isNum(l.aa)) i.altAcc = Math.round(l.aa); }
+          }
         });
         if (changed) { commit(); MapView.refresh(); }
       }
@@ -6256,6 +6406,10 @@
       if (differs) {
         const prevCount = foundCount(before);
         state.game = r.game;
+        r.changes.forEach((c) => {
+          if (!c.found || c.was || state.game.info[c.abbr]) return;
+          state.game.info[c.abbr] = { how: 'live', fromName: typeof msg.w === 'string' ? msg.w.slice(0, 30) : '', fromDev: String(msg.d).slice(0, 20), gotAt: lastRecv, v: APP_VERSION };
+        });
         remember();
         commit({ animate: true });
         if (r.changes.length) announce(r.changes, msg.w);
@@ -6339,6 +6493,7 @@
       ensureOn() { if (!state.game.sync) { state.game.sync = { topic: LiveCrypto.newTopic(), key: LiveCrypto.newKey() }; commit(); } },
       leave() { state.game.sync = null; commit(); },
       sendNow() { queue(0); },
+      device: () => meta.dev,
       relay: RELAY,
     };
   })();
@@ -6680,6 +6835,14 @@
   Awake.sync();
   GapFill.soon(4000);
   Live.boot();
+  // Fill in records for plates found before this version, in this trip and saved ones, once the map data is ready.
+  setTimeout(() => {
+    try {
+      let changed = fillFindInfo(state.game);
+      (state.games || []).forEach((g) => { if (g && g.found && fillFindInfo(g)) changed = true; });
+      if (changed) saveQuiet();
+    } catch (e) { /* never block start-up */ }
+  }, 1500);
   setupServiceWorker();
   if (loaded.status === 'recovered') {
     toast({ text: 'Saved data was damaged, so a fresh game was started. The old data was kept aside.', duration: 7000 });

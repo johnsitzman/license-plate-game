@@ -903,6 +903,73 @@
       eq(C.applyReset(st, T0).game.sync, null, 'reset leaves the live trip');
     });
 
+
+    group('Find records (everything kept about each find)');
+    check('a find record survives save/load, backups, and the trip being saved away', () => {
+      const info = { how: 'typed', typed: 'cali', dev: 'abc123', tz: -300, online: true, n: 3, inState: 'GA', futureField: 'kept', nested: { no: 1 } };
+      const g = C.sanitizeGame({ id: 'g1', found: { CA: 1.7e12 }, info: { CA: info, OH: { how: 'tap' } } });
+      eq(g.info.CA.typed, 'cali');
+      eq(g.info.CA.futureField, 'kept', 'fields from newer versions are kept');
+      ok(!('nested' in g.info.CA), 'only simple values');
+      ok(!g.info.OH, 'no record for a plate that is not found');
+      const st = C.sanitizeState({ game: g, games: [g] });
+      eq(st.games[0].info.CA.how, 'typed');
+      const back = C.parseBackup(JSON.stringify(C.makeBackup(st, 1.7e12)));
+      ok(back && JSON.stringify(back).includes('"typed":"cali"'), 'backups carry the records');
+    });
+    check('removing a plate keeps the sighting in its history; finding it again starts a new record', () => {
+      let s = C.sanitizeState({ game: { id: 'g1', found: { OH: 1.7e12 }, locs: { OH: { lat: 40, lon: -83 } }, notes: { OH: { by: 'Sam' } }, info: { OH: { how: 'tap', n: 1 } } } });
+      s = C.markNotFound(s, 'OH');
+      ok(!s.game.found.OH && !s.game.info.OH);
+      eq(s.game.past.OH.length, 1);
+      eq(s.game.past.OH[0].ts, 1.7e12);
+      eq(s.game.past.OH[0].note.by, 'Sam');
+      eq(s.game.past.OH[0].info.how, 'tap');
+      eq(s.game.past.OH[0].loc.lat, 40);
+      for (let i = 0; i < 8; i++) { s = C.markFound(s, 'OH', 1.8e12 + i, null); s = C.markNotFound(s, 'OH'); }
+      eq(s.game.past.OH.length, 5, 'history is capped');
+      eq(C.sanitizeState(JSON.parse(JSON.stringify(s))).game.past.OH.length, 5, 'history survives save/load');
+    });
+    check('older finds get their details worked out once, then kept', () => {
+      const T = new Date(2026, 6, 4, 9, 0, 0).getTime();
+      const g = C.sanitizeGame({ id: 'g1', name: 'Test Trip', startedAt: T, found: { GA: T + 60000, FL: T + 3600000 },
+        locs: { GA: { lat: 32.84, lon: -83.63 }, FL: { lat: 30.33, lon: -81.66 } } });
+      ok(C.fillFindInfo(g));
+      eq(g.info.GA.n, 1); eq(g.info.FL.n, 2);
+      eq(g.info.FL.prev, 'GA'); eq(g.info.FL.gapS, 3540);
+      eq(g.info.GA.day, 1);
+      eq(g.info.GA.later, 1, 'marked as worked out afterwards');
+      eq(g.info.GA.trip, 'Test Trip');
+      eq(g.info.GA.inState, 'GA'); eq(g.info.GA.inHome, true);
+      eq(g.info.FL.inState, 'FL');
+      ok(g.info.GA.town && g.info.GA.townState, 'nearest town');
+      ok(g.info.FL.kmSoFar > 250, 'distance driven so far');
+      eq(g.info.GA.local, '2026-07-04 09:01:00');
+      ok(!C.fillFindInfo(g), 'nothing more to add');
+      // Kept as it was: removing the first plate doesn't renumber the second.
+      delete g.found.GA; delete g.info.GA;
+      C.fillFindInfo(g);
+      eq(g.info.FL.n, 2);
+    });
+    check('a location that arrives later fills in where you were', () => {
+      const g = C.sanitizeGame({ id: 'g1', found: { TX: 1.7e12 }, info: { TX: { how: 'tap' } } });
+      C.fillFindInfo(g);
+      ok(!g.info.TX.inState && !g.info.TX.later);
+      g.locs.TX = { lat: 32.78, lon: -96.8 };
+      ok(C.fillFindInfo(g));
+      eq(g.info.TX.inState, 'TX'); eq(g.info.TX.how, 'tap');
+    });
+    check('live trips: a plate taken back on another phone is kept in history', () => {
+      const lg2 = (o) => C.sanitizeGame(Object.assign({ id: 'g1' }, o));
+      const mine = lg2({ found: { TX: 1.7e12 }, mt: { TX: 1.7e12 }, info: { TX: { how: 'tap' } } });
+      const theirs = lg2({ mt: { TX: 1.7e12 + 5000 } });
+      const m = C.buildLiveMsg(theirs, 'devB', 'B', 1.7e12 + 6000);
+      m.p.TX = [0, 1.7e12 + 5000];
+      const r = C.mergeLive(mine, m).game;
+      ok(!r.found.TX);
+      eq(r.past.TX[0].info.how, 'tap');
+    });
+
     const summary = document.getElementById('summary');
     summary.textContent = results.failed ? results.failed + ' failed, ' + results.passed + ' passed' : 'All ' + results.passed + ' tests passed';
     summary.className = results.failed ? 'fail' : 'pass';

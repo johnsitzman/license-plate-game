@@ -45,6 +45,15 @@ is upgraded instead of wiped.
 - **Road gap fill:** while the app is closed nothing is recorded, so gaps are filled with the driving route between the two ends, from the [OSRM server run by FOSSGIS e.V.](https://routing.openstreetmap.de/about.html) (free for light, non-commercial use; at most 1 request per second, which the app enforces). Data © OpenStreetMap contributors (ODbL). Their terms ask for a contact email on the site: johnsitzman@gmail.com. The server address is the `ROUTE_SERVER` constant in app.js.
 - **Keep Screen On** uses the Screen Wake Lock API. iPhone web apps can't use location in the background, so this keeps the route recording in a mounted, plugged-in phone.
 
+## What's saved with each find
+
+Every find keeps a record (`game.info[plate]`) so new details can be shown later without old plates being blank:
+
+- **At the moment of the find:** how it was entered (tile tap, typed, suggestion, or from another phone in a live trip), the text typed, who tapped it, which phone, app version, time zone, whether the phone was online, and the GPS fix (accuracy, altitude, speed, heading, how fresh it was, or whether it arrived a little later).
+- **Worked out from the trip, then kept as it was:** the plate's number in the trip, trip day, the plate before it and the time between them, distance driven so far, the state or province you were in, the nearest town, and how far the plate was from home.
+
+Plates found before 1.7.9 get the second group filled in once, marked `later: 1`. Removing a plate keeps the sighting in `game.past[plate]` (the last 5). Records are stored on the phone and in backups; they aren't sent in share links or live-trip messages.
+
 ## Live trips
 
 - Sharing a trip (Share Game, or Trips › Make This Trip Live) gives it a private channel. The link and QR code carry `&live=<topic>.<key>`; anyone who imports or merges it joins, and every find, un-find, rename or finish reaches the other phones within about a second.
