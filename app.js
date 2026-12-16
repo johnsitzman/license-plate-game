@@ -15,7 +15,7 @@
    * 1. CORE
    * ===================================================================== */
 
-  const APP_VERSION = '1.9.2';
+  const APP_VERSION = '2.0.0';
   const SCHEMA_VERSION = 2;
   const STORAGE_KEY = 'plateSpotter.state';
   const MILESTONES = [10, 25, 50];
@@ -154,7 +154,7 @@
   const REGION_LABEL = { west: 'West', midwest: 'Midwest', south: 'South', northeast: 'Northeast', canada: 'Canada', mexico: 'Mexico' };
   const regionOf = (abbr) => REGION_OF[abbr] || 'south';
   /** A colored mini plate. */
-  // Plate Pal, the app's mascot (the license plate from the icon). Its face follows the game.
+  // The app's mascot (the license plate from the icon). Its face follows the game.
   const PAL_INK = '#26215c';
   function pal(mood, cls) {
     const k = 'fill="none" stroke="' + PAL_INK + '" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round"';
@@ -192,7 +192,7 @@
       '<rect x="46" y="10" width="28" height="4.4" rx="2.2" fill="#f2455a"/>' +
       '<circle cx="14" cy="64" r="2.2" fill="#ddd3bd"/><circle cx="106" cy="64" r="2.2" fill="#ddd3bd"/>' + face + '</svg>';
   }
-  // How Plate Pal feels about the current game.
+  // How the mascot feels about the current game.
   function palMood(n, ended) {
     if (n >= TOTAL) return 'cool';
     if (ended) return 'sleepy';
@@ -2695,6 +2695,8 @@
     Sheet.refresh();
     try { Tabs.refresh(); } catch (e) { /* set up later in the file */ }
     try { Awake.sync(); } catch (e) { /* set up later in the file */ }
+    try { Wrapped.maybeAuto(); } catch (e) { /* set up later in the file */ }
+    try { TripAlerts.soon(); } catch (e) { /* set up later in the file */ }
   }
 
   function requestPersist() {
@@ -2804,6 +2806,8 @@
       const finish = (btn) => {
         if (done) return;
         done = true;
+        // Some things (like the notification prompt) only work when started inside the tap itself.
+        if (btn && btn.tap) { try { btn.tap(); } catch (e) { /* ignore */ } }
         document.removeEventListener('keydown', onKey, true);
         const text = inputEl ? inputEl.value : '';
         if (inputEl) inputEl.blur();
@@ -3196,6 +3200,7 @@
     const a = e.target.closest('[data-banner]');
     if (!a) return;
     if (a.dataset.banner === 'recap') Sheet.open(recapPage(state.game.id));
+    if (a.dataset.banner === 'wrapped') { if (!Wrapped.play(state.game.id)) Sheet.open(recapPage(state.game.id)); }
     if (a.dataset.banner === 'resume') { state = resumeGame(state, state.game.id); commit(); toast({ text: 'Trip resumed', icon: 'check' }); }
     if (a.dataset.banner === 'new') newGameFlow();
   });
@@ -6553,7 +6558,8 @@
           (missing.length && missing.length < TOTAL ? '<h3 class="group-header">Still Missing (' + missing.length + ')</h3><div class="cell-group pad"><div class="badge-cloud">' +
             missing.map((p) => '<span class="plate-badge muted" title="' + esc(p.name) + '">' + p.abbr + '</span>').join('') + '</div></div>' : '') +
           '<div class="btn-stack">' +
-            '<button type="button" class="btn primary" data-action="shareImage">' + ICON.share + 'Share Recap Picture</button>' +
+            (r.found && (game.endedAt || r.complete) ? '<button type="button" class="btn primary" data-action="wrapped">' + ICON.play + 'Watch Trip Wrapped</button>' : '') +
+            '<button type="button" class="btn ' + (r.found && (game.endedAt || r.complete) ? 'secondary' : 'primary') + '" data-action="shareImage">' + ICON.share + 'Share Recap Picture</button>' +
             '<button type="button" class="btn secondary" data-action="timeline">' + ICON.car + 'Day-by-Day Timeline</button>' +
           '</div>' +
           '</div>';
@@ -6562,6 +6568,7 @@
         detail: (el) => Sheet.push(detailPage(gameId, el.dataset.abbr)),
         openMap: () => MapView.open({ gameId }),
         shareImage: () => shareRecapImage(gameId),
+        wrapped: () => Wrapped.play(gameId),
         timeline: () => Sheet.push(timelinePage(gameId)),
       },
     };
@@ -6597,10 +6604,98 @@
     ctx.font = font(600, 48);
     ctx.fillText('of ' + TOTAL + ' plates', 72 + nw + 22, 420);
 
-    // Map card
-    const mx = 60, my = 470, mw = W - 120, mh = 560;
+    drawTripMap(ctx, game, r, 60, 470, W - 120, 560, 36);
+
+    // Stats
+    const stats = [
+      [r.days ? String(r.days) : '—', r.days === 1 ? 'day' : 'days'],
+      [r.distanceKm > 0.5 ? dist(r.distanceKm).replace(/ (mi|km)$/, '') : String(r.regions.length || '—'), r.distanceKm > 0.5 ? (units() === 'km' ? 'km driven' : 'miles driven') : 'states seen'],
+      [r.bestDay ? String(r.bestDay.count) : '0', 'best day'],
+    ];
+    stats.forEach(([v, l], i) => {
+      const x = 72 + i * ((W - 144) / 3);
+      ctx.fillStyle = '#fff'; ctx.font = font(800, 72); ctx.fillText(v, x, 1150);
+      ctx.fillStyle = 'rgba(255,255,255,.85)'; ctx.font = font(600, 32); ctx.fillText(l, x, 1196);
+    });
+    ctx.fillStyle = 'rgba(255,255,255,.75)';
+    ctx.font = font(500, 30);
+    const extra = r.farthest && r.farthest.homeKm > 0 ? 'Farthest from home: ' + plateName(r.farthest.abbr) + ' (' + dist(r.farthest.homeKm) + ')' : r.complete ? 'Found every plate!' : '';
+    if (extra) ctx.fillText(extra, 72, 1282);
+
+    await shareCanvas(cv, fileSlug(game) + '-recap.png', game.name || 'Road Trip Recap');
+  }
+  function roundRect(ctx, x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+  }
+
+  /* ---------- Trip Wrapped: a story-style recap that plays on every phone when a trip is finished ---------- */
+
+  const isNight = (ts) => { const h = new Date(ts).getHours(); return h >= 20 || h < 6; };
+  const listNames = (a) => (a.length < 2 ? a.join('') : a.length === 2 ? a.join(' and ') : a.slice(0, -1).join(', ') + ' and ' + a[a.length - 1]);
+
+  /** Fun titles for the people on the trip. With several spotters everyone gets one; nobody gets more than two. */
+  function computeAwards(r, fallbackName) {
+    const finds = r.finds;
+    if (!finds.length) return [];
+    const me = fallbackName || 'You';
+    const who = (f) => (f.note && f.note.by) || me;
+    const people = [...new Set(finds.map(who))];
+    const tally = (pred) => { const m = new Map(); finds.forEach((f) => { if (pred(f)) m.set(who(f), (m.get(who(f)) || 0) + 1); }); return m; };
+    const top = (m) => { let best = null; m.forEach((v, k) => { if (!best || v > best[1]) best = [k, v]; }); return best; };
+    const plates = (n) => n + (n === 1 ? ' plate' : ' plates');
+    const out = [];
+    const add = (id, icon, title, name, why) => out.push({ id, icon, title, who: name, why });
+
+    const all = top(tally(() => true));
+    add('eagle', '🦅', 'Eagle Eye', all[0], plates(all[1]) + ' spotted');
+    add('early', '🐓', 'Early Bird', who(finds[0]), 'Spotted the first plate, ' + plateName(finds[0].abbr));
+    if (finds.length > 1 && r.finished) {
+      const l = finds[finds.length - 1];
+      add('closer', '🏁', 'The Closer', who(l), 'Found the last plate, ' + plateName(l.abbr));
+    }
+    if (r.farthest && r.farthest.homeKm > 80) add('hauler', '🚚', 'Long Hauler', who(r.farthest), plateName(r.farthest.abbr) + ', ' + dist(r.farthest.homeKm) + ' from home');
+    const night = top(tally((f) => isNight(f.ts)));
+    if (night) add('owl', '🦉', 'Night Owl', night[0], plates(night[1]) + ' after dark');
+    if (r.fastest && r.fastest.ms <= 5 * 60000) {
+      const f = finds.find((x) => x.abbr === r.fastest.b);
+      add('quick', '⚡', 'Quick Draw', who(f), 'Two plates in ' + (r.fastest.ms < 60000 ? 'seconds' : formatGap(r.fastest.ms)));
+    }
+    const intl = top(tally((f) => PLATE_BY_ABBR[f.abbr].country !== 'US'));
+    if (intl) add('globe', '🌎', 'Globetrotter', intl[0], 'Spotted ' + listNames(finds.filter((f) => who(f) === intl[0] && PLATE_BY_ABBR[f.abbr].country !== 'US').map((f) => plateName(f.abbr))));
+
+    if (people.length < 2) return out.slice(0, 5);
+    const per = new Map(people.map((p) => [p, 0]));
+    const kept = [];
+    out.forEach((a) => { if (per.get(a.who) < 2) { kept.push(a); per.set(a.who, per.get(a.who) + 1); } });
+    const counts = tally(() => true);
+    people.forEach((p) => {
+      if (!per.get(p)) kept.push({ id: 'copilot', icon: '🧭', title: 'Trusty Co-Pilot', who: p, why: plates(counts.get(p)) + ' and great company' });
+    });
+    // Keep it to one screen: everyone's first title comes first.
+    const firsts = [], seconds = [], had = new Set();
+    kept.forEach((a) => { if (had.has(a.who)) seconds.push(a); else { had.add(a.who); firsts.push(a); } });
+    return firsts.concat(seconds).slice(0, Math.max(6, firsts.length));
+  }
+
+  /** "33 states, DC, Ontario and Mexico" */
+  function foundBreakdown(game) {
+    const f = Object.keys(game.found);
+    const states = f.filter((a) => PLATE_BY_ABBR[a].country === 'US' && a !== 'DC').length;
+    const parts = [];
+    if (states) parts.push(states + (states === 1 ? ' state' : ' states'));
+    if (game.found.DC) parts.push('DC');
+    const ca = f.filter((a) => PLATE_BY_ABBR[a].country === 'Canada').map(plateName).sort();
+    ca.forEach((n) => parts.push(n));
+    if (game.found.MX) parts.push('Mexico');
+    return listNames(parts);
+  }
+
+  /* Canvas helpers shared by the recap picture and the postcard. */
+  function drawTripMap(ctx, game, r, mx, my, mw, mh, radius) {
     ctx.save();
-    roundRect(ctx, mx, my, mw, mh, 36);
+    roundRect(ctx, mx, my, mw, mh, radius);
     ctx.fillStyle = '#d8e9f8'; ctx.fill();
     ctx.clip();
     const b = interestBounds(r);
@@ -6630,45 +6725,446 @@
       ctx.lineWidth = 3 / k; ctx.strokeStyle = '#fff'; ctx.stroke();
     });
     ctx.restore();
-
-    // Stats
-    const stats = [
-      [r.days ? String(r.days) : '—', r.days === 1 ? 'day' : 'days'],
-      [r.distanceKm > 0.5 ? dist(r.distanceKm).replace(/ (mi|km)$/, '') : String(r.regions.length || '—'), r.distanceKm > 0.5 ? (units() === 'km' ? 'km driven' : 'miles driven') : 'states seen'],
-      [r.bestDay ? String(r.bestDay.count) : '0', 'best day'],
-    ];
-    stats.forEach(([v, l], i) => {
-      const x = 72 + i * ((W - 144) / 3);
-      ctx.fillStyle = '#fff'; ctx.font = font(800, 72); ctx.fillText(v, x, 1150);
-      ctx.fillStyle = 'rgba(255,255,255,.85)'; ctx.font = font(600, 32); ctx.fillText(l, x, 1196);
-    });
-    ctx.fillStyle = 'rgba(255,255,255,.75)';
-    ctx.font = font(500, 30);
-    const extra = r.farthest && r.farthest.homeKm > 0 ? 'Farthest from home: ' + plateName(r.farthest.abbr) + ' (' + dist(r.farthest.homeKm) + ')' : r.complete ? 'Found every plate!' : '';
-    if (extra) ctx.fillText(extra, 72, 1282);
-
+  }
+  const canvasFont = (w, s, italic) => (italic ? 'italic ' : '') + w + ' ' + s + 'px ui-rounded, "SF Pro Rounded", -apple-system, BlinkMacSystemFont, system-ui, sans-serif';
+  async function shareCanvas(cv, fileName, title) {
     const blob = await new Promise((res) => cv.toBlob(res, 'image/png'));
     if (!blob) { toast({ text: 'Couldn’t make the picture.' }); return; }
-    const name = (game.name || 'road-trip').replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-').toLowerCase() + '-recap.png';
-    const file = new File([blob], name, { type: 'image/png' });
+    const file = new File([blob], fileName, { type: 'image/png' });
     try {
       if (navigator.canShare && navigator.canShare({ files: [file] })) {
-        await navigator.share({ files: [file], title: game.name || 'Road Trip Recap' });
+        await navigator.share({ files: [file], title });
         return;
       }
     } catch (e) { if (e && e.name === 'AbortError') return; }
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
-    a.href = url; a.download = name;
+    a.href = url; a.download = fileName;
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(url), 10000);
     toast({ text: 'Picture saved', icon: 'check' });
   }
-  function roundRect(ctx, x, y, w, h, r) {
-    ctx.beginPath();
-    ctx.moveTo(x + r, y); ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
-    ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r); ctx.closePath();
+  const fileSlug = (game) => (game.name || 'road-trip').replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-').toLowerCase() || 'road-trip';
+
+  async function palImage(mood) {
+    const svg = pal(mood).replace('<svg ', '<svg xmlns="http://www.w3.org/2000/svg" width="378" height="264" ').replace('class="pal-sh"', 'fill="#0b7d71"');
+    const img = new Image();
+    img.src = 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+    try { await img.decode(); return img; } catch (e) { return null; }
   }
+
+  /** A vintage-style postcard of the trip: "Greetings from…", the map, a stamp and a postmark. */
+  async function drawPostcard(game) {
+    const r = computeRecap(game, Date.now());
+    const W = 1500, H = 1000, INK = '#26215c';
+    const cv = document.createElement('canvas');
+    cv.width = W; cv.height = H;
+    const ctx = cv.getContext('2d');
+    ctx.fillStyle = '#fbf6ea'; ctx.fillRect(0, 0, W, H);
+    ctx.lineWidth = 5; ctx.strokeStyle = INK;
+    roundRect(ctx, 34, 34, W - 68, H - 68, 30); ctx.stroke();
+
+    // Greetings from… and the trip name in big sticker letters.
+    ctx.fillStyle = '#f2455a';
+    ctx.font = canvasFont(800, 60, true);
+    ctx.fillText('Greetings from', 86, 150);
+    const name = (game.name || 'The Open Road').toUpperCase();
+    const maxW = 860;
+    let lines = [name], size = 150;
+    const fits = (ls, s) => { ctx.font = canvasFont(900, s); return ls.every((l) => ctx.measureText(l).width <= maxW); };
+    while (size > 96 && !fits(lines, size)) size -= 6;
+    if (!fits(lines, size)) {
+      const words = name.split(/\s+/);
+      let best = null;
+      for (let i = 1; i < words.length; i++) {
+        const ls = [words.slice(0, i).join(' '), words.slice(i).join(' ')];
+        ctx.font = canvasFont(900, 100);
+        const w = Math.max(...ls.map((l) => ctx.measureText(l).width));
+        if (!best || w < best.w) best = { ls, w };
+      }
+      lines = best ? best.ls : lines;
+      size = 110;
+      while (size > 40 && !fits(lines, size)) size -= 4;
+    }
+    ctx.font = canvasFont(900, size);
+    ctx.lineJoin = 'round';
+    let y = 150 + size * 0.95 + 10;
+    lines.forEach((l) => {
+      ctx.fillStyle = INK; ctx.fillText(l, 86 + 7, y + 9);
+      ctx.lineWidth = 7; ctx.strokeStyle = INK; ctx.strokeText(l, 86, y);
+      ctx.fillStyle = '#14b8a6'; ctx.fillText(l, 86, y);
+      y += size * 1.02;
+    });
+    const mapTop = Math.min(Math.max(y - size * 0.3 + 18, 330), 470);
+    drawTripMap(ctx, game, r, 86, mapTop, 860, H - 86 - mapTop, 26);
+    ctx.lineWidth = 5; ctx.strokeStyle = INK;
+    roundRect(ctx, 86, mapTop, 860, H - 86 - mapTop, 26); ctx.stroke();
+
+    // Stamp with a perforated edge, the mascot and the plate count.
+    const sx = 1150, sy = 84, sw = 260, sh = 300;
+    ctx.fillStyle = '#ffffff'; ctx.fillRect(sx, sy, sw, sh);
+    ctx.fillStyle = '#fbf6ea';
+    for (let i = 0; i <= 13; i++) {
+      [[sx + (i * sw) / 13, sy], [sx + (i * sw) / 13, sy + sh]].forEach(([x, yy]) => { ctx.beginPath(); ctx.arc(x, yy, 8, 0, Math.PI * 2); ctx.fill(); });
+    }
+    for (let i = 0; i <= 15; i++) {
+      [[sx, sy + (i * sh) / 15], [sx + sw, sy + (i * sh) / 15]].forEach(([x, yy]) => { ctx.beginPath(); ctx.arc(x, yy, 8, 0, Math.PI * 2); ctx.fill(); });
+    }
+    ctx.fillStyle = '#14b8a6'; ctx.fillRect(sx + 22, sy + 22, sw - 44, sh - 44);
+    const img = await palImage(r.complete ? 'cool' : 'happy');
+    if (img) ctx.drawImage(img, sx + 38, sy + 58, sw - 76, (sw - 76) * 88 / 126);
+    ctx.fillStyle = '#ffffff'; ctx.textAlign = 'center';
+    ctx.font = canvasFont(900, 30); ctx.fillText('PLATE GAME', sx + sw / 2, sy + sh - 74);
+    ctx.font = canvasFont(800, 26); ctx.fillText(r.found + ' / ' + TOTAL, sx + sw / 2, sy + sh - 40);
+    ctx.textAlign = 'left';
+
+    // Postmark: a ring with the finish date, and wavy cancel lines across the stamp.
+    const px = 1080, py = 330, pr = 92;
+    ctx.save();
+    ctx.globalAlpha = 0.6; ctx.strokeStyle = INK; ctx.fillStyle = INK; ctx.lineWidth = 5;
+    ctx.beginPath(); ctx.arc(px, py, pr, 0, Math.PI * 2); ctx.stroke();
+    ctx.lineWidth = 3; ctx.beginPath(); ctx.arc(px, py, pr - 14, 0, Math.PI * 2); ctx.stroke();
+    ctx.textAlign = 'center';
+    ctx.font = canvasFont(800, 22); ctx.fillText(r.finished ? 'FINISHED' : 'ON THE ROAD', px, py - 26);
+    const end = new Date(game.endedAt || (r.last && r.last.ts) || Date.now());
+    ctx.font = canvasFont(900, 34); ctx.fillText(end.toLocaleDateString(undefined, { month: 'short', day: 'numeric' }).toUpperCase(), px, py + 12);
+    ctx.font = canvasFont(800, 22); ctx.fillText(String(end.getFullYear()), px, py + 44);
+    ctx.lineWidth = 5;
+    for (let i = 0; i < 3; i++) {
+      ctx.beginPath();
+      for (let x = px + pr + 14; x <= 1440; x += 6) {
+        const yy = py + 34 + i * 26 + Math.sin((x - px) / 22) * 8;
+        if (x === px + pr + 14) ctx.moveTo(x, yy); else ctx.lineTo(x, yy);
+      }
+      ctx.stroke();
+    }
+    ctx.restore();
+    ctx.textAlign = 'left';
+
+    // The "address" side: the numbers, written on ruled lines.
+    const lx = 1000, lw = 420;
+    let ly = 520;
+    ctx.fillStyle = '#f2455a'; ctx.font = canvasFont(900, 120);
+    ctx.fillText(String(r.found), lx, ly);
+    const nw = ctx.measureText(String(r.found)).width;
+    ctx.fillStyle = INK; ctx.font = canvasFont(800, 38);
+    ctx.fillText('of ' + TOTAL + ' plates', lx + nw + 16, ly);
+    const facts = [];
+    const bits = [];
+    if (r.distanceKm > 0.5) bits.push(dist(r.distanceKm));
+    if (r.days) bits.push(r.days + (r.days === 1 ? ' day' : ' days'));
+    if (bits.length) facts.push(bits.join(' · '));
+    if (game.from || game.to) facts.push([game.from && game.from.name, game.to && game.to.name].map((x) => x || '…').join(' → '));
+    if (r.spotters.length > 1) facts.push('Top spotter: ' + r.spotters[0].name);
+    else if (r.farthest && r.farthest.homeKm > 80) facts.push('Farthest: ' + plateName(r.farthest.abbr));
+    facts.push(fmtDateRange(r.startedAt, game.endedAt || (r.last && r.last.ts)));
+    ly += 40;
+    facts.slice(0, 4).forEach((t) => {
+      ly += 78;
+      ctx.font = canvasFont(700, 32);
+      let s = t;
+      while (ctx.measureText(s).width > lw && s.length > 4) s = s.slice(0, -2);
+      if (s !== t) s = s.trimEnd() + '…';
+      ctx.fillStyle = INK; ctx.fillText(s, lx, ly - 14);
+      ctx.fillStyle = 'rgba(38,33,92,.25)'; ctx.fillRect(lx, ly, lw, 3);
+    });
+    ctx.fillStyle = 'rgba(38,33,92,.55)'; ctx.font = canvasFont(800, 22);
+    ctx.textAlign = 'right';
+    ctx.fillText('THE LICENSE PLATE GAME', W - 86, H - 64);
+    ctx.textAlign = 'left';
+    return cv;
+  }
+
+  /** The map for the "Your road" card: the route draws itself and the pins pop in, in order. */
+  function storyMapSVG(game, r) {
+    if (!Geo.ready()) return '';
+    const b = interestBounds(r);
+    const aspect = 1.05;
+    let vw = (b[2] - b[0]) * 1.18, vh = (b[3] - b[1]) * 1.18;
+    if (vw / vh > aspect) vh = vw / aspect; else vw = vh * aspect;
+    const cx = (b[0] + b[2]) / 2, cy = (b[1] + b[3]) / 2;
+    const vb = [cx - vw / 2, cy - vh / 2, vw, vh].map((v) => v.toFixed(1)).join(' ');
+    const sc = vw / 320;
+    const pts = r.finds.filter((f) => f.loc);
+    const step = pts.length > 1 ? 2200 / (pts.length - 1) : 0;
+    const pins = pts.map((f, i) => {
+      const [x, y] = Geo.project(f.loc.lon, f.loc.lat);
+      return '<circle class="wr-pin" style="animation-delay:' + Math.round(500 + i * step) + 'ms" cx="' + x.toFixed(1) + '" cy="' + y.toFixed(1) + '" r="' + (5 * sc).toFixed(2) + '" stroke-width="' + (2 * sc).toFixed(2) + '"/>';
+    }).join('');
+    return '<svg class="wr-map" viewBox="' + vb + '" preserveAspectRatio="xMidYMid slice" aria-hidden="true">' +
+      '<rect class="map-sea" x="-3000" y="-3000" width="6000" height="6000"/>' +
+      baseMapSVG(new Set(Object.keys(game.found))) +
+      (r.route.length > 1 ? '<path class="wr-route" pathLength="1" d="' + routePath(r.route) + '" stroke-width="' + (3 * sc).toFixed(2) + '"/>' : '') +
+      pins + '</svg>';
+  }
+
+  const Wrapped = (function () {
+    const SEEN_KEY = 'plateSpotter.wrapSeen';
+    let seen = null;
+    try { seen = JSON.parse(localStorage.getItem(SEEN_KEY) || 'null'); } catch (e) { seen = null; }
+    if (!seen || typeof seen !== 'object' || Array.isArray(seen)) {
+      // First start with this feature: trips that were already finished don't play by themselves.
+      seen = {};
+      try { allGames(state).forEach((g) => { if (g && g.endedAt) seen[g.id] = g.endedAt; }); } catch (e) { /* ignore */ }
+      saveSeen();
+    }
+    function saveSeen() { try { localStorage.setItem(SEEN_KEY, JSON.stringify(seen)); } catch (e) { /* ignore */ } }
+
+    let layer = null, cards = [], idx = 0, gameId = null, paused = false, holdTimer = null, held = false, downAt = null;
+    let postcard = null, postcardFor = null, readyAt = Date.now() + 1200, countAnim = 0;
+
+    const STORY_MS = 6500;
+
+    function buildCards(game) {
+      const r = computeRecap(game, Date.now());
+      const list = [];
+      const name = game.name || 'Road Trip';
+      const route = game.from || game.to ? [game.from && game.from.name, game.to && game.to.name].map((x) => x || '…').join(' → ') : '';
+
+      // 1. The finish line
+      let checks = '';
+      for (let row = 0; row < 4; row++) for (let col = 0; col < 6; col++) if ((row + col) % 2 === 0) checks += '<rect x="' + (col * 10) + '" y="' + (row * 10) + '" width="10" height="10"/>';
+      list.push({
+        theme: 'finish',
+        html: '<div class="wr-flag"><svg viewBox="-6 -4 74 92" aria-hidden="true"><rect class="pole" x="-4" y="-2" width="5" height="92" rx="2.5"/>' +
+            '<g class="cloth"><rect x="1" y="0" width="60" height="40" fill="#fff" stroke="#26215c" stroke-width="2.5"/><g fill="#26215c" transform="translate(1 0)">' + checks + '</g></g></svg></div>' +
+          '<p class="wr-kicker">' + (r.complete ? 'All ' + TOTAL + ' plates!' : 'Trip finished') + '</p>' +
+          '<h1 class="wr-title">That’s a wrap!</h1>' +
+          '<p class="wr-sub">' + esc(name) + '</p>' +
+          '<p class="wr-meta">' + esc(fmtDateRange(r.startedAt, game.endedAt || (r.last && r.last.ts))) + (route ? '<br>' + esc(route) : '') + '</p>' +
+          '<div class="wr-pal-wrap">' + pal(r.complete ? 'cool' : 'happy', 'wr-pal') + '</div>' +
+          '<div class="wr-finishline" aria-hidden="true"></div>',
+        enter() { setTimeout(() => { if (layer && cards[idx] === this) confetti(); }, 450); },
+      });
+
+      // 2. The count
+      const c = 2 * Math.PI * 52;
+      list.push({
+        theme: 'count',
+        html: '<p class="wr-kicker">Plates found</p>' +
+          '<div class="wr-ring"><svg viewBox="0 0 120 120" aria-hidden="true"><circle cx="60" cy="60" r="52" class="track"/>' +
+            '<circle cx="60" cy="60" r="52" class="fill" style="stroke-dasharray:' + c.toFixed(2) + ';stroke-dashoffset:' + c.toFixed(2) + '" data-to="' + (c * (1 - r.found / TOTAL)).toFixed(2) + '"/></svg>' +
+            '<div class="wr-ring-text"><strong class="wr-num" data-to="' + r.found + '">0</strong><span>of ' + TOTAL + '</span></div></div>' +
+          '<p class="wr-line">' + (r.complete ? 'Every single plate. Legendary.' : esc(foundBreakdown(game))) + '</p>' +
+          '<p class="wr-soft">' + (r.complete ? 'You cleared the whole board' : 'That’s ' + r.percent + '% of the board') + '</p>',
+        enter(el) {
+          const num = el.querySelector('.wr-num'), ring = el.querySelector('.fill');
+          const to = +num.dataset.to, t0 = performance.now(), dur = reduceMotion() ? 0 : 1400;
+          requestAnimationFrame(() => { ring.style.strokeDashoffset = ring.dataset.to; });
+          const my = ++countAnim;
+          const step = (t) => {
+            if (my !== countAnim) return;
+            const p = dur ? Math.min(1, (t - t0) / dur) : 1;
+            num.textContent = String(Math.round(to * (1 - Math.pow(1 - p, 3))));
+            if (p < 1) requestAnimationFrame(step);
+          };
+          requestAnimationFrame(step);
+        },
+      });
+
+      // 3. The road
+      const chips = [];
+      if (r.distanceKm > 0.5) chips.push([dist(r.distanceKm), 'driven']);
+      if (r.days) chips.push([String(r.days), r.days === 1 ? 'day' : 'days']);
+      if (r.regions.length) chips.push([String(r.regions.length), r.regions.some((x) => !PLATE_BY_ABBR[x] || PLATE_BY_ABBR[x].country !== 'US') ? (r.regions.length === 1 ? 'region' : 'regions') : (r.regions.length === 1 ? 'state' : 'states')]);
+      else if (r.trip.drivingMs) chips.push([formatGap(r.trip.drivingMs), 'on the road']);
+      if (Geo.ready()) {
+        list.push({
+          theme: 'road',
+          html: '<p class="wr-kicker">' + (r.located ? 'Where you found them' : 'Your board') + '</p>' +
+            '<h2 class="wr-h2">' + (r.distanceKm > 0.5 ? esc(dist(r.distanceKm)) + ' of road' : r.located ? r.located + (r.located === 1 ? ' pin' : ' pins') + ' on the map' : 'Every plate you found') + '</h2>' +
+            '<div class="wr-map-frame">' + storyMapSVG(game, r) + '</div>' +
+            (chips.length ? '<div class="wr-chips">' + chips.slice(0, 3).map(([v, l]) => '<span><strong>' + esc(v) + '</strong>' + esc(l) + '</span>').join('') + '</div>' : ''),
+          enter(el) { requestAnimationFrame(() => requestAnimationFrame(() => el.classList.add('go'))); },
+        });
+      }
+
+      // 4. First and last
+      if (r.first) {
+        const line = (f) => esc('Day ' + f.day + ' · ' + formatTime(f.ts) + (f.loc ? ' · ' + placeLabel(f.loc, true) : ''));
+        const one = r.found === 1;
+        list.push({
+          theme: 'bookends',
+          html: '<p class="wr-kicker">' + (one ? 'Your one and only' : 'It all started with') + '</p>' +
+            '<div class="wr-bookend">' + badge(r.first.abbr, 'wr-badge') + '<div><strong>' + esc(plateName(r.first.abbr)) + '</strong><small>' + line(r.first) + '</small></div></div>' +
+            (one ? '' : '<p class="wr-kicker second">…and ' + (r.finished ? 'ended' : 'so far ends') + ' with</p>' +
+              '<div class="wr-bookend late">' + badge(r.last.abbr, 'wr-badge') + '<div><strong>' + esc(plateName(r.last.abbr)) + '</strong><small>' + esc('Plate #' + r.last.n + ' · ') + line(r.last) + '</small></div></div>'),
+        });
+      }
+
+      // 5. Highlights
+      const hi = [];
+      if (r.bestDay && r.found > 2) hi.push(['🔥', 'Best day', r.bestDay.count + ' plates on ' + new Date(r.bestDay.ts).toLocaleDateString(undefined, { weekday: 'long' })]);
+      if (r.farthest && r.farthest.homeKm > 80) hi.push(['💎', 'Rarest find', plateName(r.farthest.abbr) + ', ' + dist(r.farthest.homeKm) + ' from home']);
+      if (r.fastest && r.fastest.ms < 30 * 60000) hi.push(['⚡', 'Quickest pair', r.fastest.a + ' and ' + r.fastest.b + ', ' + (r.fastest.ms < 60000 ? 'seconds apart' : formatGap(r.fastest.ms) + ' apart')]);
+      if (r.longest && r.longest.ms >= 45 * 60000) hi.push(['🏜️', 'Longest dry spell', formatGap(r.longest.ms) + ' between ' + r.longest.a + ' and ' + r.longest.b]);
+      if (r.busiestHour != null && r.busiestCount > 1) hi.push(['⏰', 'Prime time', formatHourRange(r.busiestHour) + ', ' + r.busiestCount + ' plates']);
+      if (hi.length >= 2) {
+        list.push({
+          theme: 'highlights',
+          html: '<p class="wr-kicker">The highlights</p><h2 class="wr-h2">Moments that mattered</h2>' +
+            '<div class="wr-rows">' + hi.slice(0, 4).map(([ic, l, v], i) => '<div class="wr-row" style="animation-delay:' + (250 + i * 260) + 'ms"><span class="wr-ic">' + ic + '</span><div><small>' + esc(l) + '</small><strong>' + esc(v) + '</strong></div></div>').join('') + '</div>',
+        });
+      }
+
+      // 6. The awards
+      const awards = computeAwards(r, myName() || 'You');
+      if (awards.length) {
+        const solo = new Set(awards.map((a) => a.who)).size < 2;
+        list.push({
+          theme: 'awards',
+          html: '<p class="wr-kicker">' + (solo ? 'Your titles' : 'The awards ceremony') + '</p><h2 class="wr-h2">' + (solo ? 'Look at you go' : 'And the winners are…') + '</h2>' +
+            '<div class="wr-awards">' + awards.map((a, i) => '<div class="wr-award" style="animation-delay:' + (300 + i * 320) + 'ms"><span class="wr-medal">' + a.icon + '</span>' +
+              '<div><strong>' + esc(a.title) + '</strong>' + (solo && a.who === 'You' ? '' : '<em>' + esc(a.who) + '</em>') + '<small>' + esc(a.why) + '</small></div></div>').join('') + '</div>',
+        });
+      }
+
+      // 7. The postcard
+      list.push({
+        theme: 'postcard', hold: true,
+        html: '<p class="wr-kicker">Wish you were here</p><h2 class="wr-h2">Your trip postcard</h2>' +
+          '<div class="wr-postcard"><div class="wr-postcard-wait">Writing your postcard…</div></div>' +
+          '<div class="wr-actions">' +
+            '<button type="button" class="btn primary" data-wr="share">' + ICON.share + 'Share Postcard</button>' +
+            '<div class="wr-actions-row"><button type="button" class="btn secondary" data-wr="replay">' + ICON.restore + 'Watch Again</button>' +
+            '<button type="button" class="btn secondary" data-wr="recap">' + ICON.trophy + 'Full Recap</button></div>' +
+          '</div>',
+        async enter(el) {
+          const holder = el.querySelector('.wr-postcard');
+          try {
+            if (!postcard || postcardFor !== gameId + ':' + game.endedAt) { postcard = await drawPostcard(game); postcardFor = gameId + ':' + game.endedAt; }
+            if (!layer || !holder.isConnected) return;
+            const img = new Image();
+            img.alt = 'Trip postcard';
+            img.src = postcard.toDataURL('image/png');
+            holder.innerHTML = '';
+            holder.appendChild(img);
+          } catch (e) { holder.innerHTML = '<div class="wr-postcard-wait">Couldn’t draw the postcard.</div>'; }
+        },
+      });
+      return list;
+    }
+
+    function ensureLayer() {
+      if (layer) return;
+      layer = document.createElement('div');
+      layer.className = 'wrapped';
+      layer.setAttribute('role', 'dialog');
+      layer.setAttribute('aria-modal', 'true');
+      layer.setAttribute('aria-label', 'Trip Wrapped');
+      layer.innerHTML = '<div class="wr-top"><div class="wr-bars"></div><button type="button" class="wr-close" aria-label="Close">' + ICON.close + '</button></div><div class="wr-stage"></div>';
+      document.body.appendChild(layer);
+      layer.querySelector('.wr-close').addEventListener('click', close);
+      const stage = layer.querySelector('.wr-stage');
+      stage.addEventListener('pointerdown', (e) => {
+        if (e.target.closest('button, a')) return;
+        downAt = { x: e.clientX, y: e.clientY };
+        held = false;
+        clearTimeout(holdTimer);
+        holdTimer = setTimeout(() => { held = true; setPaused(true); }, 260);
+      });
+      const up = (e, cancel) => {
+        if (!downAt) return;
+        clearTimeout(holdTimer);
+        const start = downAt;
+        downAt = null;
+        if (held) { held = false; setPaused(false); return; }
+        if (cancel) return;
+        if (e.clientY - start.y > 90 && Math.abs(e.clientX - start.x) < 80) { close(); return; }
+        if (e.clientX < layer.clientWidth * 0.3) go(idx - 1); else go(idx + 1);
+      };
+      stage.addEventListener('pointerup', (e) => up(e, false));
+      stage.addEventListener('pointercancel', (e) => up(e, true));
+      stage.addEventListener('click', (e) => {
+        const b = e.target.closest('[data-wr]');
+        if (!b) return;
+        const a = b.dataset.wr;
+        if (a === 'replay') go(0);
+        else if (a === 'recap') { const id = gameId; close(); if (Sheet.isOpen()) Sheet.push(recapPage(id)); else Sheet.open(recapPage(id)); }
+        else if (a === 'share') {
+          const g = gameById(state, gameId);
+          if (g) (postcard ? Promise.resolve(postcard) : drawPostcard(g)).then((cv) => shareCanvas(cv, fileSlug(g) + '-postcard.png', g.name || 'Road Trip Postcard'));
+        }
+      });
+      layer.querySelector('.wr-bars').addEventListener('animationend', (e) => {
+        if (e.target.classList.contains('wr-fill') && !paused) go(idx + 1);
+      });
+      document.addEventListener('keydown', (e) => {
+        if (!layer || layer.hidden) return;
+        if (e.key === 'Escape') close();
+        else if (e.key === 'ArrowRight') go(idx + 1);
+        else if (e.key === 'ArrowLeft') go(idx - 1);
+      });
+      document.addEventListener('visibilitychange', () => { if (layer && !layer.hidden) setPaused(document.visibilityState === 'hidden'); });
+    }
+
+    function setPaused(p) {
+      paused = p;
+      if (layer) layer.classList.toggle('paused', p);
+    }
+
+    function go(i) {
+      if (!layer || layer.hidden) return;
+      if (i >= cards.length) { if (cards[idx] && cards[idx].hold) return; i = cards.length - 1; }
+      if (i < 0) i = 0;
+      idx = i;
+      const card = cards[i];
+      layer.dataset.theme = card.theme;
+      const bars = layer.querySelector('.wr-bars');
+      bars.innerHTML = cards.map((c, j) => '<span class="wr-seg' + (j < i ? ' done' : '') + '">' +
+        (j === i ? '<i class="' + (c.hold ? 'wr-full' : 'wr-fill') + '" style="animation-duration:' + STORY_MS + 'ms"></i>' : '') + '</span>').join('');
+      const stage = layer.querySelector('.wr-stage');
+      const el = document.createElement('div');
+      el.className = 'wr-card wr-card-' + card.theme;
+      el.innerHTML = card.html;
+      stage.innerHTML = '';
+      stage.appendChild(el);
+      setPaused(false);
+      try { if (card.enter) card.enter(el); } catch (e) { /* a card that can't animate still shows */ }
+    }
+
+    function play(id) {
+      const game = gameById(state, id);
+      if (!game || !foundCount(game)) return false;
+      ensureLayer();
+      gameId = id;
+      if (game.endedAt) { seen[id] = game.endedAt; saveSeen(); }
+      cards = buildCards(game);
+      layer.hidden = false;
+      document.documentElement.classList.add('wrapped-open');
+      requestAnimationFrame(() => layer.classList.add('open'));
+      try { if (navigator.clearAppBadge) navigator.clearAppBadge().catch(() => {}); } catch (e) { /* ignore */ }
+      go(0);
+      return true;
+    }
+
+    function close() {
+      if (!layer || layer.hidden) return;
+      clearTimeout(holdTimer);
+      countAnim++;
+      layer.classList.remove('open');
+      document.documentElement.classList.remove('wrapped-open');
+      const l = layer;
+      setTimeout(() => { if (!l.classList.contains('open')) { l.hidden = true; l.querySelector('.wr-stage').innerHTML = ''; } }, reduceMotion() ? 0 : 260);
+    }
+
+    /** Plays a trip's Wrapped once, the first time this phone sees that it was finished. */
+    function maybeAuto() {
+      if (isOpen() || document.visibilityState === 'hidden' || Date.now() < readyAt) return;
+      if (!$('alertLayer').hidden) return;
+      const due = allGames(state).filter((g) => g && g.endedAt && seen[g.id] !== g.endedAt && foundCount(g) > 0)
+        .sort((a, b) => b.endedAt - a.endedAt);
+      if (!due.length) return;
+      // Only the newest plays; older ones are marked as seen (they can still be replayed).
+      due.slice(1).forEach((g) => { seen[g.id] = g.endedAt; });
+      saveSeen();
+      // A trip finished more than two weeks ago doesn't need a surprise replay.
+      if (Date.now() - due[0].endedAt > 14 * 864e5) { seen[due[0].id] = due[0].endedAt; saveSeen(); return; }
+      play(due[0].id);
+    }
+    const isOpen = () => !!layer && !layer.hidden;
+    return { play, close, maybeAuto, isOpen, markSeen(id, t) { seen[id] = t; saveSeen(); }, unseen: (g) => !!(g && g.endedAt && seen[g.id] !== g.endedAt) };
+  })();
 
   /* ---------- My Games ---------- */
 
@@ -6736,6 +7232,7 @@
             statRow('Status', current ? (g.endedAt ? 'Playing · finished' : 'Playing now') : g.endedAt ? 'Finished' : 'Set aside')) +
           group(
             (!current ? cell({ action: 'play', icon: 'play', color: 'var(--green)', label: 'Play This Game' }) : '') +
+            (g.endedAt && s.found ? cell({ action: 'wrapped', icon: 'play', color: 'var(--pink)', label: 'Watch Trip Wrapped' }) : '') +
             cell({ action: 'recap', icon: 'trophy', color: 'var(--orange)', label: 'Trip Recap', chevron: true }) +
             cell({ action: 'map', icon: 'map', color: 'var(--teal)', label: 'Trip Map' }) +
             cell({ action: 'rename', icon: 'pencil', color: 'var(--gray)', label: 'Rename', value: g.name || 'None' }) +
@@ -6748,6 +7245,7 @@
         openMap: () => MapView.open({ gameId: id }),
         map: () => MapView.open({ gameId: id }),
         recap: () => Sheet.push(recapPage(id)),
+        wrapped: () => Wrapped.play(id),
         play: () => {
           const before = snapshot();
           state = switchGame(state, id);
@@ -6811,13 +7309,14 @@
     const n = foundCount(state.game);
     const r = await showAlert({
       title: 'Finish this trip?',
-      message: n + ' of ' + TOTAL + ' found. You’ll get a trip recap, and you can still resume it later. Spotting another plate also picks it back up.',
+      message: n + ' of ' + TOTAL + ' found. Everyone on the trip gets to watch the Trip Wrapped. You can still resume it later; spotting another plate also picks it back up.',
       buttons: [{ label: 'Cancel', style: 'cancel', value: false }, { label: 'Finish Trip', style: 'preferred', value: true }],
     });
     if (!r.value) return;
     state = finishGame(state, state.game.id, Date.now());
     commit();
-    if (Sheet.isOpen()) Sheet.push(recapPage(state.game.id)); else Sheet.open(recapPage(state.game.id));
+    TripAlerts.sendEnd(state.game);
+    if (!Wrapped.isOpen() && !Wrapped.play(state.game.id)) { if (Sheet.isOpen()) Sheet.push(recapPage(state.game.id)); else Sheet.open(recapPage(state.game.id)); }
   }
 
   /* ---------- Trips tab ---------- */
@@ -7082,6 +7581,8 @@
     }
     return {
       beforeSave, info, shortStatus, connect,
+      /** Takes the current trip as already known (after a change that came from another phone). */
+      adopt() { if (topic) remember(); },
       boot() { if (on()) start(); },
       /** Makes the current trip live (a new private channel) if it isn't yet. */
       ensureOn() { if (!state.game.sync) { state.game.sync = { topic: LiveCrypto.newTopic(), key: LiveCrypto.newKey() }; commit(); } },
@@ -7091,6 +7592,193 @@
       relay: RELAY,
     };
   })();
+
+
+  /* ---------- Trip-end alerts ----------
+   * When someone finishes a live trip, the other phones get one notification, even with the app
+   * closed. It uses web push through the same free relay as live trips (ntfy.sh): each phone signs
+   * up for a private "-end" channel of its trip, and the phone that finishes posts one encrypted
+   * message there. The service worker unlocks it with the trip key, shows the notification and
+   * keeps the news, so the app can finish the trip and play Trip Wrapped the next time it opens. */
+  const TripAlerts = (function () {
+    const RELAY = Live.relay;
+    // ntfy.sh's public web-push key (read fresh from the relay when possible).
+    const FALLBACK_KEY = 'BEMjM0sNxh41x0a6Lz3YaqkJ7AUhZefxsOQgw-at69i0fM1CybVBcj7-QQXf4N_tPCgFnOXdRbQ5jrSrr9Yg9Lc';
+    const BOX = 'plate-push-v1', KEYS_URL = './__push/keys', INBOX_URL = './__push/inbox';
+    const META_KEY = 'plateSpotter.alerts';
+    let meta = {};
+    try { meta = JSON.parse(localStorage.getItem(META_KEY) || '{}') || {}; } catch (e) { meta = {}; }
+    meta.asked = meta.asked || {}; meta.pend = meta.pend || {};
+    const saveMeta = () => { try { localStorage.setItem(META_KEY, JSON.stringify(meta)); } catch (e) { /* ignore */ } };
+    const endTopic = (t) => t + '-end';
+    const supported = () => 'serviceWorker' in navigator && 'PushManager' in root && 'Notification' in root && !!navigator.serviceWorker.controller;
+    const permission = () => (root.Notification ? Notification.permission : 'denied');
+
+    const ready = () => Promise.race([navigator.serviceWorker.ready, new Promise((_, rej) => setTimeout(() => rej(new Error('no worker')), 8000))]);
+    async function putJSON(url, obj) {
+      const c = await caches.open(BOX);
+      await c.put(url, new Response(JSON.stringify(obj), { headers: { 'Content-Type': 'application/json' } }));
+    }
+    async function getJSON(url) {
+      try {
+        if (!(await caches.has(BOX))) return null; // don't create the box just by looking
+        const c = await caches.open(BOX); const r = await c.match(url); return r ? await r.json() : null;
+      } catch (e) { return null; }
+    }
+    /** The service worker reads trip keys from here to unlock a notification. */
+    async function writeKeys() {
+      const trips = {};
+      allGames(state).forEach((g) => { if (g && g.sync && g.sync.topic) trips[endTopic(g.sync.topic)] = { k: g.sync.key, n: g.name || '' }; });
+      await putJSON(KEYS_URL, { dev: Live.device(), total: TOTAL, trips });
+    }
+    async function vapidKey() {
+      try {
+        const r = await fetch(RELAY + '/v1/config', { cache: 'no-store' });
+        const j = await r.json();
+        if (j && typeof j.web_push_public_key === 'string' && j.web_push_public_key.length > 40) return j.web_push_public_key;
+      } catch (e) { /* use the built-in key */ }
+      return FALLBACK_KEY;
+    }
+
+    let syncing = false, again = false;
+    /** Signs this phone up for the current live trip's end (or signs it off once there's nothing to wait for). */
+    async function sync() {
+      if (!supported() || permission() !== 'granted') return;
+      if (syncing) { again = true; return; }
+      syncing = true;
+      try {
+        await writeKeys();
+        const g = state.game;
+        const want = g.sync && !g.endedAt ? [endTopic(g.sync.topic)] : [];
+        const reg = await ready();
+        let sub = await reg.pushManager.getSubscription();
+        const same = JSON.stringify(want) === JSON.stringify(meta.topics || []);
+        if (!want.length) {
+          const j = sub ? sub.toJSON() : meta.endpoint && meta.auth ? { endpoint: meta.endpoint, keys: { auth: meta.auth } } : null;
+          if (j && (meta.topics || []).length) {
+            const res = await fetch(RELAY + '/v1/webpush', { method: 'DELETE', body: JSON.stringify({ endpoint: j.endpoint, auth: j.keys.auth }) });
+            if (res.ok) { meta.topics = []; meta.at = Date.now(); saveMeta(); }
+          }
+          return;
+        }
+        // Re-send every few days: the relay forgets sign-ups that haven't been renewed in about two months.
+        if (sub && same && meta.endpoint === sub.endpoint && Date.now() - (meta.at || 0) < 3 * 864e5) return;
+        if (!sub) {
+          const key = b64urlDecode(await vapidKey());
+          try { sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key }); } catch (e) {
+            const old = await reg.pushManager.getSubscription();
+            if (old) { await old.unsubscribe(); sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key }); } else throw e;
+          }
+        }
+        const j = sub.toJSON();
+        const res = await fetch(RELAY + '/v1/webpush', { method: 'POST', body: JSON.stringify({ endpoint: j.endpoint, auth: j.keys.auth, p256dh: j.keys.p256dh, topics: want }) });
+        if (!res.ok) throw new Error('relay ' + res.status);
+        meta.topics = want; meta.endpoint = j.endpoint; meta.auth = j.keys.auth; meta.at = Date.now(); meta.err = ''; saveMeta();
+      } catch (e) {
+        meta.err = String((e && e.message) || e).slice(0, 80); saveMeta();
+      } finally {
+        syncing = false;
+        if (again) { again = false; setTimeout(sync, 500); }
+      }
+    }
+
+    /** The phone that finishes the trip tells the others' phones. */
+    async function sendEnd(game) {
+      if (!game || !game.sync || !game.endedAt) return;
+      const msg = { v: 1, k: 'end', d: Live.device(), w: myName(), n: game.name || '', e: game.endedAt, em: game.emt || game.endedAt, c: foundCount(game), t: TOTAL };
+      meta.pend[game.sync.topic] = { msg, key: game.sync.key, at: Date.now() };
+      saveMeta();
+      // Sign this phone off first, so it doesn't notify itself.
+      await sync();
+      await flush();
+    }
+    async function flush() {
+      for (const [topic, p] of Object.entries(meta.pend)) {
+        if (Date.now() - p.at > 12 * 3600e3) { delete meta.pend[topic]; continue; }
+        if (navigator.onLine === false) return;
+        // If the trip was resumed before this got out, don't send it.
+        const g = allGames(state).find((x) => x && x.sync && x.sync.topic === topic);
+        if (!g || !g.endedAt) { delete meta.pend[topic]; continue; }
+        try {
+          const body = await LiveCrypto.seal(p.key, p.msg);
+          const res = await fetch(RELAY + '/' + endTopic(topic) + '?firebase=no', { method: 'POST', body, keepalive: true });
+          if (res.ok) delete meta.pend[topic];
+        } catch (e) { /* try again when there's signal */ }
+      }
+      saveMeta();
+    }
+
+    /** News the service worker kept from notifications: finish those trips here too. */
+    async function checkInbox() {
+      if (!('caches' in root)) return;
+      const box = await getJSON(INBOX_URL);
+      if (!box || !Array.isArray(box.items) || !box.items.length) return;
+      try { await (await caches.open(BOX)).delete(INBOX_URL); } catch (e) { /* ignore */ }
+      let changed = false;
+      box.items.forEach((it) => {
+        if (!it || typeof it.topic !== 'string' || !isTs(it.e)) return;
+        const em = isTs(it.em) ? it.em : it.e;
+        const g = allGames(state).find((x) => x && x.sync && x.sync.topic === it.topic);
+        if (!g || (g.emt || 0) >= em) return;
+        g.endedAt = it.e; g.emt = em;
+        changed = true;
+      });
+      try { if (navigator.clearAppBadge) navigator.clearAppBadge().catch(() => {}); } catch (e) { /* ignore */ }
+      if (changed) { Live.adopt(); commit(); }
+    }
+
+    /** Asks once per live trip, with a tap, whether to turn alerts on. */
+    async function maybeAsk() {
+      const g = state.game;
+      if (!g.sync || g.endedAt || !supported() || permission() !== 'default') return;
+      if (meta.asked[g.sync.topic] || Wrapped.isOpen() || !$('alertLayer').hidden || document.visibilityState === 'hidden') return;
+      meta.asked[g.sync.topic] = Date.now(); saveMeta();
+      await showAlert({
+        title: 'Know when the trip ends?',
+        message: 'When anyone finishes this trip, you’ll get one notification, even if the app is closed. Your Trip Wrapped will be waiting.',
+        buttons: [{ label: 'Not Now', style: 'cancel', value: false }, { label: 'Turn On', style: 'preferred', value: true, tap: () => request() }],
+      });
+    }
+    let asking = null;
+    /** Must start inside a tap: iPhone only shows the permission prompt then. */
+    function request() {
+      if (!root.Notification || !Notification.requestPermission) return Promise.resolve('denied');
+      if (!asking) {
+        asking = Promise.resolve(Notification.requestPermission()).then((p) => {
+          asking = null;
+          if (p === 'granted') { sync(); toast({ text: 'You’ll get a heads-up when the trip ends.', icon: 'check' }); }
+          try { Sheet.refresh(); } catch (e) { /* ignore */ }
+          return p;
+        }, () => { asking = null; return 'denied'; });
+      }
+      return asking;
+    }
+    function status() {
+      if (!supported()) return 'unsupported';
+      const p = permission();
+      if (p === 'denied') return 'denied';
+      if (p !== 'granted') return 'off';
+      return meta.err && !(meta.topics || []).length ? 'error' : 'on';
+    }
+
+    let soonTimer = null;
+    function soon() { clearTimeout(soonTimer); soonTimer = setTimeout(() => { sync(); flush(); maybeAsk(); }, 2500); }
+    function boot() {
+      if (!('serviceWorker' in navigator)) return;
+      navigator.serviceWorker.addEventListener('message', (e) => { if (e.data && e.data.type === 'TRIP_INBOX') checkInbox(); });
+      document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') { checkInbox(); soon(); } });
+      root.addEventListener('online', () => flush());
+      navigator.serviceWorker.ready.then(() => { checkInbox(); soon(); }).catch(() => {});
+    }
+    return { boot, sync, soon, sendEnd, flush, checkInbox, request, status, maybeAsk, endTopic };
+  })();
+
+  function alertsGroup() {
+    const st = TripAlerts.status();
+    const value = { on: 'On', off: 'Off', denied: 'Off in Settings', unsupported: 'Home Screen only', error: 'Not connected' }[st];
+    return '<div class="alerts-group">' + group(cell({ action: 'alerts', icon: 'flag', color: 'var(--pink)', label: 'Trip-End Alerts', value: st === 'off' ? 'Turn On' : value }), null,
+      'When anyone finishes the trip, every phone gets a notification, even with the app closed, and plays the Trip Wrapped.') + '</div>';
+  }
 
   const livePage = {
     title: 'Live Trip',
@@ -7118,6 +7806,7 @@
         '<h3 class="group-header">Your Name</h3>' +
         '<div class="cell-group pad"><input class="field" id="liveName" type="text" maxlength="30" placeholder="So others see “Ellie found Texas!”" autocapitalize="words" autocomplete="off" autocorrect="off" enterkeyhint="done" value="' + esc(state.settings.liveName || '') + '"></div>' +
         '<div class="btn-stack"><button type="button" class="btn primary" data-action="invite">' + ICON.qr + 'Invite Someone to This Trip</button></div>' +
+        alertsGroup() +
         '<p class="group-footer">Phones sync while the app is open. A phone that was closed catches up within a few seconds of opening it, as long as it was closed for less than about 12 hours (or another phone in the trip is open).</p>' +
         group(cell({ action: 'leave', label: 'Stop Live Sync on This Phone', cls: 'destructive centered' }), null, 'This phone keeps its plates but stops sending and receiving. Other phones aren’t affected.') +
         '</div>';
@@ -7131,6 +7820,16 @@
     },
     actions: {
       enable: () => { Live.ensureOn(); Sheet.push(sharePage); },
+      alerts: () => {
+        const st = TripAlerts.status();
+        if (st === 'off') { TripAlerts.request(); return; }
+        if (st === 'error') { TripAlerts.sync().then(() => Sheet.refresh()); toast({ text: 'Trying again…' }); return; }
+        showAlert({ title: 'Trip-end alerts', message: {
+          on: 'They’re on. When anyone finishes this trip, this phone gets one notification, and the Trip Wrapped is ready when you open the app.',
+          denied: 'Notifications for Plate Game are turned off. To turn them on: iPhone Settings › Notifications › Plate Game › Allow Notifications.',
+          unsupported: 'Alerts work in the Home Screen app. In Safari, tap Share › Add to Home Screen, then open Plate Game from your Home Screen.',
+        }[st] || '', buttons: [{ label: 'OK', style: 'cancel' }] });
+      },
       invite: () => Sheet.push(sharePage),
       leave: async () => {
         const r = await showAlert({
@@ -7429,6 +8128,8 @@
   Awake.sync();
   GapFill.soon(4000);
   Live.boot();
+  TripAlerts.boot();
+  setTimeout(() => { try { Wrapped.maybeAuto(); } catch (e) { /* ignore */ } }, 1600);
   // Fill in records for plates found before this version, in this trip and saved ones, once the map data is ready.
   setTimeout(() => {
     try {
@@ -7455,7 +8156,8 @@
 
   // Hooks used by the automated browser tests.
   root.PlateApp = {
-    getState: () => clone(state), resetFlow, Sheet, Scanner, MapView, SvgMap, GLMap, Offline, Loc, Live,
+    getState: () => clone(state), resetFlow, Sheet, Scanner, MapView, SvgMap, GLMap, Offline, Loc, Live, Wrapped, TripAlerts, computeAwards, drawPostcard,
+    finishTrip: () => finishFlow(),
     setState: (s) => { state = sanitizeState(s); commit(); },
   };
 })(typeof window !== 'undefined' ? window : globalThis);

@@ -7,7 +7,7 @@ dependencies, no build step.
 | File | Purpose |
 | --- | --- |
 | `index.html` | App shell and iOS meta tags |
-| `styles.css` | The Plate Pal look from the app icon: flat colors, navy ink outlines, cream plates and crisp sticker shadows; light (cream) and dark (night navy) modes; safe areas |
+| `styles.css` | The look from the app icon: flat colors, navy ink outlines, cream plates and crisp sticker shadows; light (cream) and dark (night navy) modes; safe areas |
 | `app.js` | All logic: plate data, name matching, storage, sharing, QR codes, location, maps, recap, UI |
 | `mapdata.js` | Built-in outline map: state/province outlines, lakes and ~1,000 cities, from Natural Earth (public domain). Used when the street map can't load. |
 | `maplibre-gl.mjs`, `maplibre-gl-worker.mjs`, `maplibre-gl.css` | MapLibre GL JS 6.22.0, the open-source library that draws the street map (BSD-3-Clause, see `maplibre-LICENSE.txt`) |
@@ -20,9 +20,10 @@ dependencies, no build step.
 ## Layout
 
 - **Tab bar:** Plates, Map, Trips, More. The quick-add field sits just above it, within thumb reach.
-- **Plates:** teal progress card with Plate Pal (the mascot, whose face changes as you find more plates) and milestone stars, To Find / Found / All switch, and a grid of plate tiles colored by region (West, Midwest, South, Northeast, Canada). Tap a tile to find or un-find it; touch and hold a found tile for its details.
+- **Plates:** teal progress card with the license-plate mascot (whose face changes as you find more plates) and milestone stars, To Find / Found / All switch, and a grid of plate tiles colored by region (West, Midwest, South, Northeast, Canada). Tap a tile to find or un-find it; touch and hold a found tile for its details.
 - **Map:** full-screen trip map with a summary card and Play Trip.
 - **Trips:** the current trip (recap, timeline, stats, share) and past trips.
+- **Trip Wrapped:** finishing a trip plays a full-screen story on every phone in the trip: the finish line, the count, the route drawing itself on the map, first and last plates, highlights, an awards ceremony for the spotters, and a postcard picture to share. Tap the sides to step through, hold to pause, swipe down or tap X to close. Replay it from the trip banner, the recap or the trip's page.
 - **More:** sharing, While Driving options, settings, backups, and Reset Game.
 
 ## Shipping an update
@@ -69,5 +70,6 @@ The pin mover's search box looks up addresses with [OpenStreetMap Nominatim](htt
 - **Relay:** [ntfy.sh](https://ntfy.sh) (free, no account). Messages are posted with `?firebase=no` and read back over a live stream (`/sse?since=`). The relay address can be overridden with `localStorage['plateSpotter.relay']`.
 - **Encryption:** each message is AES-GCM sealed with a 128-bit key that only exists in the share link. ntfy sees the channel name, IP addresses and message times, never plates, names or places. Messages stay on ntfy for 12 hours.
 - **Merging:** each plate keeps the time of its last change; the newest change wins, and if two phones both found a plate the earliest sighting is kept. Phones that missed something reply with their full trip, so everyone converges.
+- **Trip-end alerts:** when anyone finishes a live trip, the other phones get one notification even with the app closed (Home Screen app, notifications allowed). Each phone signs up through ntfy.sh's web push (`POST /v1/webpush`) for a private `<channel>-end` topic; the finishing phone posts one encrypted message there. The service worker unlocks it with the trip key (kept in the `plate-push-v1` cache), shows the notification, and keeps the news so the app finishes the trip and plays Trip Wrapped on its next open, even after ntfy's 12-hour cache. Phones sign off once the trip is finished.
 - **Limits:** iPhone web apps only sync while open. A phone that was closed catches up when reopened (from the 12-hour cache, or from any other phone that's open). ntfy.sh allows about 250 messages a day per network; on a 429 the app waits 5 minutes. The GPS route isn't synced, only finds and their locations.
 - Reset or Stop Live Sync affects only that phone.

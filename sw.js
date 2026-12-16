@@ -8,7 +8,7 @@
  *   ofm-recent-v1  map tiles seen recently (trimmed to the newest few thousand)
  *   ofm-assets-v1  map style, icons and fonts
  *   sat-recent-v1  aerial photos seen recently (trimmed) */
-const VERSION = '1.9.2';
+const VERSION = '2.0.0';
 const CACHE = 'plate-spotter-' + VERSION;
 const ASSETS = [
   './',
@@ -142,5 +142,79 @@ self.addEventListener('fetch', (event) => {
       }
       throw err;
     }
+  })());
+});
+
+/* ---------- Trip-end alerts ----------
+ * When someone finishes a live trip, the relay (ntfy.sh) pushes its encrypted "trip finished"
+ * message here, even while the app is closed. The trip key the app left in the plate-push
+ * cache unlocks it. Every push shows a notification (iPhone requires that), and the news is
+ * kept so the app can finish the trip and play Trip Wrapped when it opens. */
+const BOX = 'plate-push-v1';
+const KEYS_URL = './__push/keys';
+const INBOX_URL = './__push/inbox';
+
+function b64urlBytes(s) {
+  const b = atob(s.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((s.length + 3) % 4));
+  const out = new Uint8Array(b.length);
+  for (let i = 0; i < b.length; i++) out[i] = b.charCodeAt(i);
+  return out;
+}
+async function unseal(k, text) {
+  if (typeof text !== 'string' || !text.startsWith('L1.')) return null;
+  try {
+    const key = await crypto.subtle.importKey('raw', b64urlBytes(k), 'AES-GCM', false, ['decrypt']);
+    const buf = b64urlBytes(text.slice(3));
+    const plain = new Uint8Array(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: buf.slice(0, 12) }, key, buf.slice(12)));
+    let data = plain.slice(1);
+    if (plain[0] === 1) data = new Uint8Array(await new Response(new Blob([data]).stream().pipeThrough(new DecompressionStream('deflate-raw'))).arrayBuffer());
+    return JSON.parse(new TextDecoder().decode(data));
+  } catch (e) { return null; }
+}
+async function readBox(url) {
+  try { const r = await (await caches.open(BOX)).match(url); return r ? await r.json() : null; } catch (e) { return null; }
+}
+async function keepNews(item) {
+  const box = (await readBox(INBOX_URL)) || { items: [] };
+  box.items = (Array.isArray(box.items) ? box.items : []).filter((x) => x && x.topic !== item.topic).concat(item).slice(-10);
+  await (await caches.open(BOX)).put(INBOX_URL, new Response(JSON.stringify(box), { headers: { 'Content-Type': 'application/json' } }));
+}
+const notify = (title, body, extra) => self.registration.showNotification(title, Object.assign({
+  body, icon: './icon-192.png', badge: './icon-192.png', data: { wrap: 1 },
+}, extra || {}));
+
+self.addEventListener('push', (event) => {
+  event.waitUntil((async () => {
+    let data = {};
+    try { data = event.data ? event.data.json() : {}; } catch (e) { data = {}; }
+    if (data.event === 'subscription_expiring') {
+      return notify('Trip alerts need a quick refresh', 'Open Plate Game to keep getting a heads-up when your trip ends.', { tag: 'expiring' });
+    }
+    const m = data.message || {};
+    const keys = (await readBox(KEYS_URL)) || {};
+    const trip = keys.trips && typeof m.topic === 'string' ? keys.trips[m.topic] : null;
+    const msg = trip ? await unseal(trip.k, m.message) : null;
+    if (msg && msg.k === 'end') {
+      const total = msg.t || keys.total || 54;
+      await keepNews({ topic: m.topic.replace(/-end$/, ''), e: msg.e, em: msg.em, c: msg.c, at: Date.now() });
+      try { if (self.navigator.setAppBadge) await self.navigator.setAppBadge(1); } catch (e) { /* ignore */ }
+      const name = (msg.n || trip.n || '').trim();
+      const who = (msg.w || '').trim();
+      return notify('🏁 ' + (name || 'Your trip') + ' is a wrap!',
+        (who ? who + ' finished the trip' : 'The trip is finished') + ' with ' + msg.c + ' of ' + total + ' plates. Tap to watch your Trip Wrapped.',
+        { tag: 'end-' + m.topic });
+    }
+    return notify('Plate Game', 'Your trip has news. Open the app to see it.', { tag: 'news' });
+  })());
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  event.waitUntil((async () => {
+    const wins = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
+    for (const c of wins) {
+      try { await c.focus(); c.postMessage({ type: 'TRIP_INBOX' }); return; } catch (e) { /* try the next */ }
+    }
+    await self.clients.openWindow('./');
   })());
 });
