@@ -15,7 +15,7 @@
    * 1. CORE
    * ===================================================================== */
 
-  const APP_VERSION = '1.9.1';
+  const APP_VERSION = '1.9.2';
   const SCHEMA_VERSION = 2;
   const STORAGE_KEY = 'plateSpotter.state';
   const MILESTONES = [10, 25, 50];
@@ -76,6 +76,7 @@
     ['WY', 'Wyoming', 'US', ['wyo']],
     ['ON', 'Ontario', 'Canada', ['ont']],
     ['QC', 'Québec', 'Canada', ['que', 'pq']],
+    ['MX', 'Mexico', 'Mexico', ['mex', 'mejico', 'old mexico', 'estados unidos mexicanos']],
   ];
 
   // Fun facts shown on a plate's detail page: [nickname, capital].
@@ -98,6 +99,7 @@
     VT: ['The Green Mountain State', 'Montpelier'], VA: ['Old Dominion', 'Richmond'], WA: ['The Evergreen State', 'Olympia'],
     WV: ['The Mountain State', 'Charleston'], WI: ['America’s Dairyland', 'Madison'], WY: ['The Equality State', 'Cheyenne'],
     ON: ['Yours to Discover', 'Toronto'], QC: ['Je me souviens', 'Québec City'],
+    MX: ['¡Bienvenidos!', 'Mexico City'],
   };
 
   // Inputs that genuinely mean more than one plate.
@@ -147,8 +149,9 @@
     south: 'AL AR DE DC FL GA KY LA MD MS NC OK SC TN TX VA WV',
     northeast: 'CT ME MA NH NJ NY PA RI VT',
     canada: 'ON QC',
+    mexico: 'MX',
   }).forEach(([r, list]) => list.split(' ').forEach((a) => { REGION_OF[a] = r; }));
-  const REGION_LABEL = { west: 'West', midwest: 'Midwest', south: 'South', northeast: 'Northeast', canada: 'Canada' };
+  const REGION_LABEL = { west: 'West', midwest: 'Midwest', south: 'South', northeast: 'Northeast', canada: 'Canada', mexico: 'Mexico' };
   const regionOf = (abbr) => REGION_OF[abbr] || 'south';
   /** A colored mini plate. */
   // Plate Pal, the app's mascot (the license plate from the icon). Its face follows the game.
@@ -1247,7 +1250,7 @@
       remaining: TOTAL - n,
       percent: Math.round((n / TOTAL) * 100),
       us, usTotal: PLATES.filter((p) => p.country === 'US').length,
-      canada: n - us, canadaTotal: PLATES.filter((p) => p.country === 'Canada').length,
+      canada: entries.filter(([a]) => PLATE_BY_ABBR[a].country === 'Canada').length, canadaTotal: PLATES.filter((p) => p.country === 'Canada').length,
       first: n ? { abbr: entries[0][0], ts: entries[0][1] } : null,
       latest: n ? { abbr: entries[n - 1][0], ts: entries[n - 1][1] } : null,
       today: entries.filter(([, ts]) => sameDay(ts, now)).length,
@@ -1353,10 +1356,9 @@
       return inside;
     }
 
-    /** Which state/province a point is in (US + Canada), or null. */
+    /** Which state/province a point is in (US, Canada, or Mexico as a whole), or null. */
     function regionAt(lon, lat) {
       for (const r of regions) {
-        if (r.kind === 'MX') continue;
         let inside = false;
         r.rings.forEach((ring, i) => {
           const b = r.boxes[i];
@@ -1378,7 +1380,6 @@
         const cl = Math.cos(lat * D2R);
         let best = 0.3 ** 2; // about 30 km
         for (const r of regions) {
-          if (r.kind === 'MX') continue;
           r.rings.forEach((ring, i) => {
             const b = r.boxes[i];
             if (lon < b[0] - 0.5 || lon > b[2] + 0.5 || lat < b[1] - 0.5 || lat > b[3] + 0.5) return;
@@ -2985,7 +2986,7 @@
       li.innerHTML =
         '<button type="button" class="row">' +
           '<span class="tile-abbr">' + p.abbr + '</span>' +
-          (p.country === 'Canada' ? '<span class="tag">Canada</span>' : '') +
+          (p.country !== 'US' ? '<span class="tag">' + esc(p.country) + '</span>' : '') +
           '<span class="check" aria-hidden="true">' + ICON.check + '</span>' +
           '<span class="tile-foot"><span class="row-sub"></span><span class="row-name">' + esc(p.name) + '</span></span>' +
         '</button>' +
@@ -3241,8 +3242,8 @@
     const left = TOTAL - n;
     $('progressCount').textContent = String(n);
     $('navSub').textContent = n + ' of ' + TOTAL;
-    $('pcBig').textContent = n === TOTAL ? 'All 53 found!' : n === 0 ? 'Let’s find some plates!' : left + (left === 1 ? ' plate' : ' plates') + ' to go!';
-    $('progressPct').textContent = n === TOTAL ? 'Every state, DC, Ontario and Québec!'
+    $('pcBig').textContent = n === TOTAL ? 'All ' + TOTAL + ' found!' : n === 0 ? 'Let’s find some plates!' : left + (left === 1 ? ' plate' : ' plates') + ' to go!';
+    $('progressPct').textContent = n === TOTAL ? 'Every state, DC, Ontario, Québec and Mexico!'
       : n === 0 ? 'Tap a plate below, or type its name.'
         : n >= 50 ? 'Almost there, eyes peeled!'
           : (() => { const next = [10, 25, 50].find((m) => m > n); const k = next - n; return k + ' more to the next ★'; })();
@@ -3382,8 +3383,8 @@
         confetti();
         const s = computeStats(state.game, Date.now());
         showAlert({
-          title: 'You found all 53!',
-          message: 'Every state, DC, Ontario and Québec' + (s.runningMs >= 60000 ? ' in ' + formatDuration(s.runningMs) : '') + '. What a road trip!',
+          title: 'You found all ' + TOTAL + '!',
+          message: 'Every state, DC, Ontario, Québec and Mexico' + (s.runningMs >= 60000 ? ' in ' + formatDuration(s.runningMs) : '') + '. What a road trip!',
           buttons: [{ label: 'Hooray!', style: 'cancel', value: false }, { label: 'See Trip Recap', style: 'preferred', value: true }],
         }).then((r) => { if (r.value) Sheet.open(recapPage(state.game.id)); });
       }, 450);
@@ -4411,7 +4412,7 @@
       const parts = { other: [], insets: [], frames: '', lakes: '' };
       Geo.regions().forEach((r) => {
         const d = Geo.pathFor(r.code);
-        const cls = r.kind === 'MX' ? 'land mx' : PLATE_BY_ABBR[r.code] ? 'land plate' : 'land ca';
+        const cls = PLATE_BY_ABBR[r.code] ? 'land plate' : r.kind === 'MX' ? 'land mx' : 'land ca';
         (r.code === 'AK' || r.code === 'HI' ? parts.insets : parts.other).push({ code: r.code, d, cls });
       });
       parts.frames = MAP_FRAMES().map((b) =>
@@ -5891,7 +5892,7 @@
     render() {
       const saved = new Set(loadOffline().areas.filter((a) => a.kind === 'state').map((a) => a.code));
       return '<div class="page-pad">' +
-        group(SORTED_PLATES.map((p) =>
+        group(SORTED_PLATES.filter((p) => p.abbr !== 'MX').map((p) =>
           '<button type="button" class="cell" data-action="pick" data-code="' + p.abbr + '"' + (saved.has(p.abbr) ? ' disabled' : '') + '>' +
             badge(p.abbr, 'small') + '<span class="cell-label">' + esc(p.name) + '</span>' +
             (saved.has(p.abbr) ? '<span class="cell-value">Added</span>' : '<span class="cell-chevron">' + ICON.plus + '</span>') +
@@ -5961,7 +5962,7 @@
       const since = Date.now() - last;
       if (since < 1100) await wait(1100 - since);
       last = Date.now();
-      const params = new URLSearchParams({ q: text.trim().slice(0, 200), format: 'jsonv2', limit: '5', countrycodes: 'us,ca', 'accept-language': 'en' });
+      const params = new URLSearchParams({ q: text.trim().slice(0, 200), format: 'jsonv2', limit: '5', countrycodes: 'us,ca,mx', 'accept-language': 'en' });
       if (near) params.set('viewbox', [near.lon - 4, near.lat + 3, near.lon + 4, near.lat - 3].map((v) => v.toFixed(3)).join(','));
       let res;
       try {
@@ -5976,7 +5977,7 @@
         if (!isNum(lat) || !isNum(lon)) return null;
         const parts = String(x.display_name || '').split(',').map((v) => v.trim()).filter(Boolean);
         const title = x.name || parts[0] || 'Result';
-        const detail = parts.filter((v) => v !== title && v !== 'United States' && v !== 'Canada').slice(0, 4).join(', ');
+        const detail = parts.filter((v) => v !== title && v !== 'United States' && v !== 'Canada' && v !== 'México' && v !== 'Mexico').slice(0, 4).join(', ');
         return { lat, lon, title: title.slice(0, 80), detail: detail.slice(0, 120), zoom: zoomFor(x) };
       }).filter(Boolean);
       remember(key, results);
@@ -6311,7 +6312,7 @@
       (sub ? '<small>' + esc(sub) + '</small>' : '') + '</span></div>';
   }
 
-  const FIRST_LABEL = { west: 'Western', midwest: 'Midwest', south: 'Southern', northeast: 'Northeast', canada: 'Canadian' };
+  const FIRST_LABEL = { west: 'Western', midwest: 'Midwest', south: 'Southern', northeast: 'Northeast', canada: 'Canadian', mexico: 'Mexican' };
 
   /** How unusual a find is, from how far the plate is from home. */
   function rarityOf(f) {
@@ -6348,7 +6349,7 @@
       const place = placeOf(l);
       rows.push(factRow('Spotted', place && place.city ? placeLabel(l) : (place && place.where ? 'In ' + regionName(place.where) : 'Location saved')));
       if (f.homeKm != null) {
-        const home = p.country === 'Canada' ? 'province' : p.abbr === 'DC' ? 'district' : 'state';
+        const home = p.country === 'Mexico' ? 'country' : p.country === 'Canada' ? 'province' : p.abbr === 'DC' ? 'district' : 'state';
         rows.push(factRow('From Home', f.inHome ? 'In its home ' + home : dist(f.homeKm) + ' away'));
       }
     }
@@ -6391,7 +6392,7 @@
         return '<div class="page-pad">' +
           '<div class="detail-hero">' +
             '<span class="plate-art" style="--accent:var(--r-' + regionOf(p.abbr) + ')"><small>' + esc(p.nickname) + '</small><b>' + p.abbr + '</b><small>' + esc(p.name) + '</small></span>' +
-            '<h2>' + esc(p.name) + (p.country === 'Canada' ? ' <span class="tag">Canada</span>' : '') + '</h2>' +
+            '<h2>' + esc(p.name) + (p.country !== 'US' ? ' <span class="tag">' + esc(p.country) + '</span>' : '') + '</h2>' +
             '<p>' + ord(f.n) + ' plate · Day ' + f.day + ' · ' + esc(fmtWhenShort(f.ts)) + '</p>' +
             badgesHTML(findBadges(recap, f)) +
           '</div>' +
@@ -6519,7 +6520,7 @@
         const c = 2 * Math.PI * 52;
         const tiles = [];
         if (r.distanceKm > 0.5) {
-          const ca = r.regions.some((x) => !PLATE_BY_ABBR[x] || PLATE_BY_ABBR[x].country === 'Canada');
+          const ca = r.regions.some((x) => !PLATE_BY_ABBR[x] || PLATE_BY_ABBR[x].country !== 'US');
           const word = ca ? (r.regions.length === 1 ? 'region' : 'regions') : (r.regions.length === 1 ? 'state' : 'states');
           tiles.push(tile('Distance', dist(r.distanceKm), r.regions.length ? 'through ' + r.regions.length + ' ' + word : ''));
         }
@@ -6530,7 +6531,7 @@
         if (r.trip.drivingMs) tiles.push(tile('Time Driving', formatGap(r.trip.drivingMs)));
 
         const missing = SORTED_PLATES.filter((p) => !game.found[p.abbr]);
-        const status = game.endedAt ? 'Finished ' + formatFoundTime(game.endedAt, now) : r.complete ? 'All 53 found!' : 'In progress';
+        const status = game.endedAt ? 'Finished ' + formatFoundTime(game.endedAt, now) : r.complete ? 'All ' + TOTAL + ' found!' : 'In progress';
         return '<div class="page-pad">' +
           '<div class="recap-hero">' + pal(r.complete ? 'cool' : game.endedAt ? 'happy' : 'wink', 'recap-pal') +
             '<p class="eyebrow">' + esc(status) + '</p>' +
@@ -6594,7 +6595,7 @@
     ctx.fillText(String(r.found), 72, 420);
     const nw = ctx.measureText(String(r.found)).width;
     ctx.font = font(600, 48);
-    ctx.fillText('of 53 plates', 72 + nw + 22, 420);
+    ctx.fillText('of ' + TOTAL + ' plates', 72 + nw + 22, 420);
 
     // Map card
     const mx = 60, my = 470, mw = W - 120, mh = 560;
@@ -6611,7 +6612,7 @@
     const found = new Set(Object.keys(game.found));
     Geo.regions().forEach((reg) => {
       const path = new Path2D(Geo.pathFor(reg.code));
-      ctx.fillStyle = reg.kind === 'MX' ? '#ecebe6' : found.has(reg.code) ? '#7fd99a' : PLATE_BY_ABBR[reg.code] ? '#ffffff' : '#ecebe6';
+      ctx.fillStyle = found.has(reg.code) ? '#7fd99a' : PLATE_BY_ABBR[reg.code] ? '#ffffff' : '#ecebe6';
       ctx.fill(path);
       ctx.strokeStyle = '#a9a59a'; ctx.lineWidth = 1.2 / k; ctx.stroke(path);
     });

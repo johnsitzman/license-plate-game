@@ -73,7 +73,7 @@
     }
 
     /* ---------- Plate data ---------- */
-    group('Plate data (all 53)');
+    group('Plate data (all 54)');
     const EXPECTED = {
       AL: 'Alabama', AK: 'Alaska', AZ: 'Arizona', AR: 'Arkansas', CA: 'California', CO: 'Colorado', CT: 'Connecticut',
       DE: 'Delaware', DC: 'District of Columbia', FL: 'Florida', GA: 'Georgia', HI: 'Hawaii', ID: 'Idaho', IL: 'Illinois',
@@ -83,23 +83,27 @@
       NC: 'North Carolina', ND: 'North Dakota', OH: 'Ohio', OK: 'Oklahoma', OR: 'Oregon', PA: 'Pennsylvania',
       RI: 'Rhode Island', SC: 'South Carolina', SD: 'South Dakota', TN: 'Tennessee', TX: 'Texas', UT: 'Utah',
       VT: 'Vermont', VA: 'Virginia', WA: 'Washington', WV: 'West Virginia', WI: 'Wisconsin', WY: 'Wyoming',
-      ON: 'Ontario', QC: 'Québec',
+      ON: 'Ontario', QC: 'Québec', MX: 'Mexico',
     };
-    check('exactly 53 plates', () => eq(C.PLATES.length, 53));
+    check('exactly 54 plates', () => eq(C.PLATES.length, 54));
     check('every expected abbreviation and name is present', () => {
       for (const [a, n] of Object.entries(EXPECTED)) {
         ok(C.PLATE_BY_ABBR[a], 'missing ' + a);
         eq(C.PLATE_BY_ABBR[a].name, n, a);
       }
-      eq(Object.keys(EXPECTED).length, 53);
+      eq(Object.keys(EXPECTED).length, 54);
     });
     check('no duplicate abbreviations or names', () => {
-      eq(new Set(C.PLATES.map((p) => p.abbr)).size, 53);
-      eq(new Set(C.PLATES.map((p) => p.name)).size, 53);
+      eq(new Set(C.PLATES.map((p) => p.abbr)).size, 54);
+      eq(new Set(C.PLATES.map((p) => p.name)).size, 54);
     });
-    check('countries: 51 US (incl. DC), 2 Canada (ON, QC)', () => {
+    check('countries: 51 US (incl. DC), 2 Canada (ON, QC), 1 Mexico', () => {
       eq(C.PLATES.filter((p) => p.country === 'US').length, 51);
       eq(C.PLATES.filter((p) => p.country === 'Canada').map((p) => p.abbr).sort(), ['ON', 'QC']);
+      eq(C.PLATES.filter((p) => p.country === 'Mexico').map((p) => p.abbr), ['MX']);
+    });
+    check('Mexico was added at the end, so older share links keep their meaning', () => {
+      eq(C.PLATES[52].abbr, 'QC'); eq(C.PLATES[53].abbr, 'MX');
     });
 
     /* ---------- Name matching ---------- */
@@ -112,6 +116,8 @@
     });
     const none = (input) => check('“' + input + '” → no match', () => eq(C.resolveInput(input).kind, 'none'));
 
+    ['Mexico', 'mexico', 'México', 'MX', 'mex', 'Mejico', 'Mexcio'].forEach((x) => match(x, 'MX'));
+    ['New Mexico', 'new mex', 'n mex', 'NM', 'New Mexcio'].forEach((x) => match(x, 'NM'));
     // Full names, any case, extra spaces
     match('Texas', 'TX'); match('texas', 'TX'); match('  NEW YORK ', 'NY'); match('new hampshire', 'NH');
     match('District of Columbia', 'DC'); match('Washington', 'WA'); match('West Virginia', 'WV'); match('Virginia', 'VA');
@@ -170,18 +176,18 @@
       const back = C.decodeGame(C.encodeGame(sampleGame));
       eq(back, G(sampleGame));
     });
-    check('round-trip with all 53 found', () => {
+    check('round-trip with all 54 found', () => {
       const g = { name: '', startedAt: null, found: {} };
       C.PLATES.forEach((p, i) => { g.found[p.abbr] = Date.UTC(2026, 6, 1) + i * 3600000; });
       const back = C.decodeGame(C.encodeGame(g));
-      eq(Object.keys(back.found).length, 53);
+      eq(Object.keys(back.found).length, 54);
       eq(back.found, g.found);
     });
     check('round-trip of an empty game', () => {
       const back = C.decodeGame(C.encodeGame({ name: '', startedAt: null, found: {} }));
       eq(back, G({}));
     });
-    check('link is short: 17 plates + name < 120 chars; all 53 < 300 chars', () => {
+    check('link is short: 17 plates + name < 120 chars; all 54 < 300 chars', () => {
       const g = { name: 'Florida Road Trip 2026', startedAt: Date.now() - 864e5 * 3, found: {} };
       C.PLATES.slice(0, 17).forEach((p, i) => { g.found[p.abbr] = Date.now() - i * 5400000; });
       const code = C.encodeGame(g);
@@ -526,12 +532,12 @@
       const code = C.encodeGame(sampleGame);
       eq(code[0], 'A', 'first byte 1 → "A"');
     });
-    check('share link with 53 located plates still fits a scannable QR code', () => {
+    check('share link with 54 located plates still fits a scannable QR code', () => {
       const g = { found: {}, locs: {} };
       C.PLATES.forEach((p, i) => { g.found[p.abbr] = 1.7e12 + i * 36e5; g.locs[p.abbr] = { lat: 30 + i * 0.37, lon: -120 + i * 0.91 }; });
       const link = 'https://someone.github.io/license-plate-game/#game=' + C.encodeGame(g);
       ok(link.length < 500, 'length ' + link.length);
-      eq(Object.keys(C.parseGameLink(link).locs).length, 53);
+      eq(Object.keys(C.parseGameLink(link).locs).length, 54);
       ok(C.qrEncode(link, 'L').version <= 15, 'QR version');
     });
 
@@ -617,7 +623,7 @@
     });
 
     group('Map and recap');
-    check('map data: all 53 plates have an outline and a home point', () => {
+    check('map data: all 54 plates have an outline and a home point', () => {
       ok(C.Geo.ready());
       C.PLATES.forEach((p) => { ok(C.Geo.pathFor(p.abbr).length > 20, p.abbr); ok(C.Geo.centroid(p.abbr), p.abbr); });
     });
@@ -627,6 +633,7 @@
       eq(where(43.65, -79.38), 'ON'); eq(where(45.50, -73.57), 'QC'); eq(where(38.9, -77.03), 'DC');
       eq(where(61.2, -149.9), 'AK'); eq(where(21.3, -157.86), 'HI'); eq(where(57.05, -135.33), 'AK');
       eq(where(41.82, -71.41), 'RI'); eq(where(39.16, -75.52), 'DE');
+      eq(where(19.43, -99.13), 'MX'); eq(where(32.52, -117.02), 'MX');
       eq(where(45.0, -40.0), null, 'mid-Atlantic');
     });
     check('names the nearest city', () => {

@@ -1,6 +1,6 @@
 # The License Plate Game
 
-A license plate spotting game (50 US states + DC, Ontario, Québec) built as an
+A license plate spotting game (50 US states + DC, Ontario, Québec and Mexico) built as an
 offline-first Progressive Web App for iPhone. Plain HTML/CSS/JavaScript, no
 dependencies, no build step.
 
