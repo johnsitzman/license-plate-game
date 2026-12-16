@@ -15,7 +15,7 @@
    * 1. CORE
    * ===================================================================== */
 
-  const APP_VERSION = '2.0.0';
+  const APP_VERSION = '2.1.0';
   const SCHEMA_VERSION = 2;
   const STORAGE_KEY = 'plateSpotter.state';
   const MILESTONES = [10, 25, 50];
@@ -1169,6 +1169,79 @@
     return { game: sanitizeGame(g), changes, behind };
   }
 
+
+  /* ----- Sharing the GPS route in a live trip -----
+   * The route is too big for one relay message (4 KB), so it travels in chunks: points as
+   * differences from the one before (milliseconds, and 1/10,000 of a degree). Each phone also
+   * sends a digest of the route, one [count, checksum] per hour; a phone that has points the
+   * other lacks sends those hours. Both end up with the same route: every point either phone recorded. */
+  const TRACK_CHUNK = 380;
+  function encodeTrackChunk(points) {
+    const pts = points.slice(0, TRACK_CHUNK);
+    if (!pts.length) return null;
+    const out = [];
+    let pt = pts[0][0], pa = 0, po = 0;
+    pts.forEach((p, i) => {
+      const la = Math.round(p[1] * 1e4), lo = Math.round(p[2] * 1e4);
+      out.push(i ? p[0] - pt : 0, la - pa, lo - po);
+      pt = p[0]; pa = la; po = lo;
+    });
+    return { a: pts[0][0], p: out };
+  }
+  function decodeTrackChunk(c) {
+    if (!c || !isTs(c.a) || !Array.isArray(c.p) || c.p.length % 3 || c.p.length > TRACK_CHUNK * 3 + 3) return [];
+    const out = [];
+    let t = c.a, la = 0, lo = 0;
+    for (let i = 0; i < c.p.length; i += 3) {
+      const [dt, da, dn] = [c.p[i], c.p[i + 1], c.p[i + 2]];
+      if (![dt, da, dn].every((v) => Number.isInteger(v))) return [];
+      t += i ? dt : 0; la += da; lo += dn;
+      const lat = la / 1e4, lon = lo / 1e4;
+      if (isTs(t) && Math.abs(lat) <= 90 && Math.abs(lon) <= 180) out.push([t, lat, lon]);
+    }
+    return out;
+  }
+  const hourOf = (t) => Math.floor(t / 36e5);
+  /** [first hour, count, checksum, count, checksum, …] for the last week of the route. */
+  function trackDigest(track) {
+    if (!track.length) return null;
+    const last = hourOf(track[track.length - 1][0]);
+    const h0 = Math.max(hourOf(track[0][0]), last - 167);
+    const cells = new Array((last - h0 + 1) * 2).fill(0);
+    track.forEach((p) => {
+      const h = hourOf(p[0]);
+      if (h < h0) return;
+      const i = (h - h0) * 2;
+      cells[i]++;
+      cells[i + 1] = (cells[i + 1] + (p[0] % 65521) * 31 + 7) % 65521;
+    });
+    return [h0].concat(cells);
+  }
+  /** Hours (from the digest's range) where this route differs from the other phone's. */
+  function trackHoursToSend(track, digest) {
+    const mine = trackDigest(track);
+    if (!mine) return [];
+    const theirs = new Map();
+    if (Array.isArray(digest) && isNum(digest[0])) for (let i = 1; i + 1 < digest.length; i += 2) theirs.set(digest[0] + (i - 1) / 2, digest[i] + ':' + digest[i + 1]);
+    const out = [];
+    for (let i = 1; i + 1 < mine.length; i += 2) {
+      const h = mine[0] + (i - 1) / 2;
+      if (!mine[i]) continue;
+      if ((theirs.get(h) || '0:0') !== mine[i] + ':' + mine[i + 1]) out.push(h);
+    }
+    return out;
+  }
+  /** Adds route points from another phone. Returns how many were new. */
+  function mergeTrackPoints(game, points) {
+    if (!points.length) return 0;
+    const have = new Set(game.track.map((p) => p[0]));
+    const add = points.filter((p) => !have.has(p[0]) && (have.add(p[0]), true));
+    if (!add.length) return 0;
+    game.track = game.track.concat(add.map((p) => [p[0], round(p[1], 4), round(p[2], 4)])).sort((a, b) => a[0] - b[0]);
+    if (game.track.length > MAX_TRACK) game.track = game.track.slice(-MAX_TRACK);
+    return add.length;
+  }
+
   /** Live-trip encryption: AES-GCM with the key from the share link. The relay only ever sees ciphertext. */
   const LiveCrypto = {
     async key(k) { return crypto.subtle.importKey('raw', b64urlDecode(k), 'AES-GCM', false, ['encrypt', 'decrypt']); },
@@ -1538,9 +1611,30 @@
   }
 
   /** Recorded GPS points plus each find's location, in time order. */
+  /** The recorded route without GPS spikes: a lone fix that jumps away and straight back. */
+  function cleanTrack(track) {
+    const pts = track.map((p) => ({ t: p[0], lat: p[1], lon: p[2] }));
+    if (pts.length < 3) return pts;
+    const kmh = (a, b) => distanceKm(a.lon, a.lat, b.lon, b.lat) / Math.max(1 / 3600, (b.t - a.t) / 36e5);
+    const out = [pts[0]];
+    for (let i = 1; i < pts.length - 1; i++) {
+      const a = out[out.length - 1], p = pts[i], c = pts[i + 1];
+      const spike = kmh(a, p) > 250 && kmh(p, c) > 250 && distanceKm(a.lon, a.lat, c.lon, c.lat) < distanceKm(a.lon, a.lat, p.lon, p.lat) * 0.5;
+      if (!spike) out.push(p);
+    }
+    out.push(pts[pts.length - 1]);
+    return out;
+  }
+  /** The points the route is drawn through: the GPS route, plus plates found before it started or after it ended
+   *  (or every plate with a location, when there's no GPS route). Plates found during the GPS route aren't route
+   *  points: their pins sit on it, and an estimated stretch of road isn't broken up by them. */
   function basePoints(game) {
-    const pts = game.track.map((p) => ({ t: p[0], lat: p[1], lon: p[2] }));
-    for (const [a, l] of Object.entries(game.locs)) if (!l.approx || !game.track.length) pts.push({ t: game.found[a], lat: l.lat, lon: l.lon, abbr: a });
+    const pts = cleanTrack(game.track);
+    const t0 = pts.length >= 2 ? pts[0].t : Infinity, t1 = pts.length >= 2 ? pts[pts.length - 1].t : -Infinity;
+    for (const [a, l] of Object.entries(game.locs)) {
+      const t = game.found[a];
+      if ((!l.approx || !game.track.length) && (t < t0 || t > t1)) pts.push({ t, lat: l.lat, lon: l.lon, abbr: a });
+    }
     pts.sort((x, y) => x.t - y.t);
     return withAnchors(game, pts);
   }
@@ -1580,10 +1674,11 @@
    * While the app is closed nothing is recorded, so the route has gaps. A gap is filled with the driving
    * route between its two ends (from a route server), timed so the drive ends when you reopened the app.
    * Filled stretches are marked est (estimated). */
-  const GAP_MIN_KM = 3, GAP_MIN_MS = 4 * 60000, GAP_MAX_KM = 1500;
+  const GAP_MIN_KM = 2, GAP_MIN_MS = 75000, GAP_MAX_KM = 1500;
   const gapKey = (a, b) => (a.anchor === 'start' ? 'S' + anchorKey(a) + '_' + b.t : b.anchor === 'end' ? a.t + '_E' + anchorKey(b) : a.t + '-' + b.t);
   const FILL_KEY_RE = /^(\d+-\d+|S-?\d+\.\d+,-?\d+\.\d+_\d+|\d+_E-?\d+\.\d+,-?\d+\.\d+)$/;
-  const gapSource = (game) => (game.track.length >= 2 ? withAnchors(game, game.track.map((p) => ({ t: p[0], lat: p[1], lon: p[2] }))) : basePoints(game));
+  // Gaps are looked for in exactly the points the route is drawn through, so every filled gap shows.
+  const gapSource = (game) => basePoints(game);
 
   /** Gaps worth filling: you moved 3+ km over 4+ minutes with nothing recorded in between. */
   function findGaps(game) {
@@ -2619,6 +2714,7 @@
     foundCount, markFound, markNotFound, applyReset, applyRestore, mergeGames, applyImport,
     encodeGame, decodeGame, parseGameLink, parseBackupText, makeBackup,
     liveBody, liveBodies, stampLiveChanges, buildLiveMsg, mergeLive, LiveCrypto, parseLiveParam,
+    encodeTrackChunk, decodeTrackChunk, trackDigest, trackHoursToSend, mergeTrackPoints, cleanTrack,
     computeStats, formatFoundTime, formatDuration,
     newId, sanitizeLoc, sanitizePlace, withAnchors, sanitizeInfo, fillFindInfo, archiveFind, movePin, resetPin, timeAtSpot, renumberFinds, setFindLocation, basePoints, routePoints, findGaps, withFills, decodePolyline, simplifyLine, makeFill, allGames, gameById, newGame, switchGame, deleteGame, renameGame, finishGame, resumeGame,
     addGames, addTrackPoint, distanceKm, analyzeTrip, buildTimeline, parseBackup, describeFinds, computeRecap, routeDistanceKm, formatDistance, formatHourRange, Geo,
@@ -3240,7 +3336,8 @@
     const day = started ? Math.round((startOfDay(now) - startOfDay(started)) / 864e5) + 1 : 0;
     eb.classList.toggle('live', !!started && !g.endedAt);
     const liveOn = !!g.sync && Live.info().status === 'live';
-    $('eyebrowText').textContent = (g.endedAt ? 'Trip finished' : !started ? 'Ready when you are' : 'Day ' + day + ' · On the road') + (liveOn ? ' · Live' : '');
+    const paused = !!g.sync && Live.info().status === 'limited';
+    $('eyebrowText').textContent = (g.endedAt ? 'Trip finished' : !started ? 'Ready when you are' : 'Day ' + day + ' · On the road') + (liveOn ? ' · Live' : paused ? ' · Sync paused' : '');
     eb.classList.toggle('synced', liveOn);
 
     // Progress card.
@@ -7417,7 +7514,7 @@
     let meta = {};
     try { meta = JSON.parse(localStorage.getItem(META_KEY) || '{}') || {}; } catch (e) { meta = {}; }
     if (typeof meta.dev !== 'string' || meta.dev.length < 8) meta.dev = b64urlEncode(crypto.getRandomValues(new Uint8Array(9)));
-    meta.last = meta.last || {}; meta.sent = meta.sent || {}; meta.peers = meta.peers || {};
+    meta.last = meta.last || {}; meta.sent = meta.sent || {}; meta.peers = meta.peers || {}; meta.trSent = meta.trSent || {};
     let metaTimer = null;
     const saveMeta = () => { clearTimeout(metaTimer); metaTimer = setTimeout(() => { try { localStorage.setItem(META_KEY, JSON.stringify(meta)); } catch (e) { /* ignore */ } }, 300); };
     saveMeta();
@@ -7438,7 +7535,7 @@
     function beforeSave() {
       if (!on()) { if (topic) stop(); return; }
       if (knownId !== state.game.id || !known) remember();
-      else if (stampLiveChanges(state.game, known, Date.now())) { remember(); queue(500); }
+      else if (stampLiveChanges(state.game, known, Date.now())) { remember(); queue(2500); }
       if (state.game.sync.topic !== topic) start();
     }
     function start() {
@@ -7489,6 +7586,7 @@
       const msg = await LiveCrypto.open(state.game.sync.key, j.message);
       if (!msg || msg.d === meta.dev || !state.game.sync || state.game.sync.topic !== t) return;
       lastRecv = Date.now();
+      if (msg.k === 'tr') { takeTrack(msg); return; }
       const peers = meta.peers[t] || (meta.peers[t] = {});
       peers[String(msg.d).slice(0, 20)] = { w: typeof msg.w === 'string' ? msg.w.slice(0, 30) : '', t: lastRecv };
       saveMeta();
@@ -7511,6 +7609,69 @@
         try { Tabs.refresh(); Sheet.refresh(); } catch (e) { /* ignore */ }
       }
       if (r.behind) queue(600 + Math.random() * 1400);
+      if (Array.isArray(msg.k2)) { const hours = trackHoursToSend(state.game.track, msg.k2); if (hours.length) scheduleTrack(hours); }
+    }
+
+    /* The GPS route: chunks of points, sent as the route grows and when another phone is missing some. */
+    const gotTimes = new Set();
+    let trTimer = null;
+    const trHours = new Set();
+    function takeTrack(msg) {
+      const pts = decodeTrackChunk(msg.c);
+      pts.forEach((p) => gotTimes.add(p[0]));
+      const added = mergeTrackPoints(state.game, pts);
+      if (!added) return;
+      saveQuiet();
+      try { MapView.refreshRoute(); MapView.refresh(); GapFill.soon(8000); Tabs.refresh(); } catch (e) { /* not ready */ }
+    }
+    function scheduleTrack(hours, delay) {
+      hours.forEach((h) => trHours.add(h));
+      clearTimeout(trTimer);
+      trTimer = setTimeout(sendTrack, delay == null ? 1500 + Math.random() * 2500 : delay);
+    }
+    async function sendTrack() {
+      trTimer = null;
+      if (!on() || !topic || navigator.onLine === false || status === 'limited') return;
+      const t = topic, key = state.game.sync.key, now = Date.now();
+      meta.trLog = (meta.trLog || []).filter((x) => now - x < 30 * 60000);
+      const wm = meta.trSent[t] || 0;
+      const pts = state.game.track.filter((p) => trHours.has(hourOf(p[0])) || (p[0] > wm && !gotTimes.has(p[0])));
+      trHours.clear();
+      for (let i = 0; i < pts.length; i += TRACK_CHUNK) {
+        const chunk = pts.slice(i, i + TRACK_CHUNK);
+        // At most 8 route messages every half hour, to stay well inside the relay's daily limit.
+        if (meta.trLog.length >= 8) { chunk.concat(pts.slice(i + TRACK_CHUNK)).forEach((p) => trHours.add(hourOf(p[0]))); scheduleTrack([], 10 * 60000); break; }
+        try {
+          const body = await LiveCrypto.seal(key, { v: 1, k: 'tr', d: meta.dev, t: now, c: encodeTrackChunk(chunk) });
+          const res = await fetch(RELAY + '/' + t + '?firebase=no', { method: 'POST', body, keepalive: true });
+          if (res.status === 429) { limited(); break; }
+          if (!res.ok) throw new Error('relay ' + res.status);
+          meta.trLog.push(Date.now());
+          meta.trSent[t] = Math.max(meta.trSent[t] || 0, chunk[chunk.length - 1][0]);
+          saveMeta();
+        } catch (e) { scheduleTrack(chunk.map((p) => hourOf(p[0])), 60000); break; }
+      }
+    }
+    // While open: send new route points every so often, and say hello now and then so phones compare routes.
+    setInterval(() => {
+      if (!on() || !topic || status !== 'live') return;
+      const wm = meta.trSent[topic] || 0;
+      const fresh = state.game.track.filter((p) => p[0] > wm && !gotTimes.has(p[0]));
+      if (fresh.length >= 30 || (fresh.length && Date.now() - fresh[0][0] > 15 * 60000)) scheduleTrack([], 0);
+      if (Date.now() - (meta.sent[topic] || 0) > 30 * 60000 && !pending) queue(1000);
+    }, 60000);
+    function limited() {
+      if (status !== 'limited') toast({ text: 'Live sync is paused: the free relay’s daily limit was reached. It picks up again by itself.', duration: 7000 });
+      setStatus('limited');
+      queue(5 * 60000);
+    }
+    /** Starts over: reads the relay's last 12 hours again and sends this phone's whole trip and route digest. */
+    function syncNow() {
+      if (!on() || !topic) return;
+      delete meta.last[topic]; saveMeta();
+      if (status === 'limited') setStatus('connecting');
+      connect();
+      queue(0);
     }
     // Several messages can arrive at once (catching up); tell the player once.
     function announce(changes, who) {
@@ -7543,12 +7704,16 @@
       const t = topic, key = state.game.sync.key;
       try {
         let msg = buildLiveMsg(state.game, meta.dev, state.settings.liveName || '', Date.now());
+        const dg = trackDigest(state.game.track);
+        if (dg) msg.k2 = dg;
         let body = await LiveCrypto.seal(key, msg);
+        if (body.length > 3900 && msg.k2) { msg.k2 = [msg.k2[0] + Math.max(0, (msg.k2.length - 1) / 2 - 48)].concat(msg.k2.slice(-96)); body = await LiveCrypto.seal(key, msg); }
+        if (body.length > 3900 && msg.k2) { delete msg.k2; body = await LiveCrypto.seal(key, msg); }
         // The relay takes up to 4 KB per message; drop notes, then locations, if a trip ever gets that big.
         if (body.length > 3900) { for (const a in msg.p) msg.p[a] = msg.p[a].slice(0, 5); body = await LiveCrypto.seal(key, msg); }
         if (body.length > 3900) { for (const a in msg.p) msg.p[a] = msg.p[a].slice(0, 2); body = await LiveCrypto.seal(key, msg); }
         const res = await fetch(RELAY + '/' + t + '?firebase=no', { method: 'POST', body, keepalive: true });
-        if (res.status === 429) { setStatus('limited'); queue(5 * 60000); return; }
+        if (res.status === 429) { limited(); return; }
         if (!res.ok) throw new Error('relay ' + res.status);
         if (topic === t) { pending = false; meta.sent[t] = Date.now(); saveMeta(); if (status === 'limited') setStatus(es ? 'live' : 'connecting'); }
         try { Tabs.refresh(); Sheet.refresh(); } catch (e) { /* ignore */ }
@@ -7588,6 +7753,7 @@
       ensureOn() { if (!state.game.sync) { state.game.sync = { topic: LiveCrypto.newTopic(), key: LiveCrypto.newKey() }; commit(); } },
       leave() { state.game.sync = null; commit(); },
       sendNow() { queue(0); },
+      syncNow,
       device: () => meta.dev,
       relay: RELAY,
     };
@@ -7805,9 +7971,10 @@
           '<div class="cell static"><span class="cell-label">Last sent</span><span class="cell-value">' + esc(i.pending ? 'Waiting to send' : when(i.lastSent)) + '</span></div>') +
         '<h3 class="group-header">Your Name</h3>' +
         '<div class="cell-group pad"><input class="field" id="liveName" type="text" maxlength="30" placeholder="So others see “Ellie found Texas!”" autocapitalize="words" autocomplete="off" autocorrect="off" enterkeyhint="done" value="' + esc(state.settings.liveName || '') + '"></div>' +
-        '<div class="btn-stack"><button type="button" class="btn primary" data-action="invite">' + ICON.qr + 'Invite Someone to This Trip</button></div>' +
+        '<div class="btn-stack"><button type="button" class="btn primary" data-action="invite">' + ICON.qr + 'Invite Someone to This Trip</button>' +
+          '<button type="button" class="btn secondary" data-action="syncNow">' + ICON.restore + 'Sync Now</button></div>' +
         alertsGroup() +
-        '<p class="group-footer">Phones sync while the app is open. A phone that was closed catches up within a few seconds of opening it, as long as it was closed for less than about 12 hours (or another phone in the trip is open).</p>' +
+        '<p class="group-footer">Plates, pins and the GPS route are shared, so every phone shows the same map. Phones sync while the app is open. A phone that was closed catches up within a few seconds of opening it, as long as it was closed for less than about 12 hours (or another phone in the trip is open).</p>' +
         group(cell({ action: 'leave', label: 'Stop Live Sync on This Phone', cls: 'destructive centered' }), null, 'This phone keeps its plates but stops sending and receiving. Other phones aren’t affected.') +
         '</div>';
     },
@@ -7831,6 +7998,11 @@
         }[st] || '', buttons: [{ label: 'OK', style: 'cancel' }] });
       },
       invite: () => Sheet.push(sharePage),
+      syncNow: () => {
+        if (navigator.onLine === false) { toast({ text: 'No signal right now. It will sync when there is.' }); return; }
+        Live.syncNow();
+        toast({ text: 'Syncing with the other phones…', icon: 'check' });
+      },
       leave: async () => {
         const r = await showAlert({
           title: 'Stop live sync?', message: 'This phone keeps its plates but stops getting updates from the others. To rejoin, scan the trip’s code again.',

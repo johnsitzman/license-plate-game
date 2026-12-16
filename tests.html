@@ -747,7 +747,7 @@
     check('no gaps: parked (barely moved), short hops, and GPS glitches', () => {
       const t0 = Date.UTC(2026, 11, 5, 14);
       eq(C.findGaps(C.sanitizeGame({ track: [[t0, 33, -84], [t0 + 5 * 36e5, 33.005, -84]] })).length, 0, 'parked');
-      eq(C.findGaps(C.sanitizeGame({ track: [[t0, 33, -84], [t0 + 2 * 60000, 32.97, -84]] })).length, 0, '2 minutes');
+      eq(C.findGaps(C.sanitizeGame({ track: [[t0, 33, -84], [t0 + 40000, 32.99, -84]] })).length, 0, 'short hop');
       eq(C.findGaps(C.sanitizeGame({ track: [[t0, 33, -84], [t0 + 5 * 60000, 30, -84]] })).length, 0, '330 km in 5 min');
       eq(C.findGaps(C.sanitizeGame({})).length, 0, 'empty');
     });
@@ -777,6 +777,57 @@
       eq(est[0].t, gap.b.t - 3600 * 1000, 'leaves an hour before arriving');
       eq(est[2].t, gap.b.t);
       ok(est[1].lon > -83.99, 'goes round the bend');
+    });
+    check('a missed stretch of a few minutes is filled too', () => {
+      const t0 = Date.UTC(2026, 11, 5, 14);
+      eq(C.findGaps(C.sanitizeGame({ track: [[t0, 33, -84], [t0 + 2 * 60000, 32.97, -84]] })).length, 1, '3 km in 2 minutes');
+    });
+    check('a plate found during a gap doesn’t break the filled road', () => {
+      const g = gapGame();
+      const gap = C.findGaps(g)[0];
+      // Found while the app was closed on this phone (by the other phone), in the middle of the gap.
+      g.found.TN = gap.a.t + 36e5; g.locs.TN = { lat: 32.5, lon: -84.2 };
+      g.fills[gap.key] = C.makeFill(gap, fakeRoute(gap, 104, 3600));
+      eq(C.findGaps(g).length, 1, 'still one gap, same key');
+      eq(C.findGaps(g)[0].key, gap.key);
+      const pts = C.routePoints(g);
+      eq(pts.filter((p) => p.est).length, 3, 'the road is drawn');
+      ok(!pts.some((p) => p.abbr === 'TN'), 'the pin isn’t a route point');
+    });
+    check('plates found before the GPS route started still join the route', () => {
+      const g = gapGame();
+      g.found.KY = g.track[0][0] - 36e5; g.locs.KY = { lat: 34, lon: -84 };
+      eq(C.routePoints(g)[0].abbr, 'KY');
+    });
+    check('a lone GPS spike is dropped from the route', () => {
+      const t0 = Date.UTC(2026, 11, 5, 14);
+      const tr = [[t0, 33, -84], [t0 + 30000, 33.004, -84], [t0 + 60000, 35.5, -80], [t0 + 90000, 33.008, -84], [t0 + 120000, 33.012, -84]];
+      const pts = C.routePoints(C.sanitizeGame({ track: tr }));
+      eq(pts.length, 4);
+      ok(pts.every((p) => p.lat < 34));
+    });
+    check('route chunks: round trip, compact, junk refused', () => {
+      const t0 = Date.UTC(2026, 11, 5, 14);
+      const tr = Array.from({ length: 380 }, (_, i) => [t0 + i * 37000 + (i % 7), +(33 + i * 0.0041).toFixed(4), +(-84 - i * 0.0033).toFixed(4)]);
+      const c = C.encodeTrackChunk(tr);
+      eq(C.decodeTrackChunk(JSON.parse(JSON.stringify(c))), tr);
+      ok(JSON.stringify(c).length < 380 * 16, JSON.stringify(c).length);
+      eq(C.decodeTrackChunk({ a: t0, p: [0, 1] }), []);
+      eq(C.decodeTrackChunk({ a: t0, p: [0, 'x', 1] }), []);
+      eq(C.decodeTrackChunk(null), []);
+    });
+    check('two phones’ routes: digests find the missing hours, merging gives both the same route', () => {
+      const t0 = Date.UTC(2026, 11, 5, 14);
+      const A = C.sanitizeGame({ track: Array.from({ length: 60 }, (_, i) => [t0 + i * 120000, 33 + i * 0.01, -84]) });
+      const B = C.sanitizeGame({ track: Array.from({ length: 60 }, (_, i) => [t0 + 36e5 + i * 120000 + 7, 33.3 + i * 0.01, -84]) });
+      const hoursA = C.trackHoursToSend(A.track, C.trackDigest(B.track));
+      const hoursB = C.trackHoursToSend(B.track, C.trackDigest(A.track));
+      ok(hoursA.length && hoursB.length, hoursA + ' / ' + hoursB);
+      const take = (from, to, hours) => C.mergeTrackPoints(to, C.decodeTrackChunk(C.encodeTrackChunk(from.track.filter((p) => hours.includes(Math.floor(p[0] / 36e5))))));
+      ok(take(A, B, hoursA) > 0); ok(take(B, A, hoursB) > 0);
+      eq(A.track, B.track);
+      eq(C.trackHoursToSend(A.track, C.trackDigest(B.track)), []);
+      eq(C.mergeTrackPoints(A, B.track.slice(0, 10)), 0, 'nothing new twice');
     });
     check('trip stats with a fill: distance by road, wait before leaving is a stop, top speed only from GPS', () => {
       const g = gapGame();
