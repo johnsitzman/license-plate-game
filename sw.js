@@ -8,7 +8,7 @@
  *   ofm-recent-v1  map tiles seen recently (trimmed to the newest few thousand)
  *   ofm-assets-v1  map style, icons and fonts
  *   sat-recent-v1  aerial photos seen recently (trimmed) */
-const VERSION = '2.1.0';
+const VERSION = '2.2.0';
 const CACHE = 'plate-spotter-' + VERSION;
 const ASSETS = [
   './',
@@ -146,7 +146,7 @@ self.addEventListener('fetch', (event) => {
 });
 
 /* ---------- Trip-end alerts ----------
- * When someone finishes a live trip, the relay (ntfy.sh) pushes its encrypted "trip finished"
+ * When someone finishes a live trip, the game's sync server pushes its encrypted "trip finished"
  * message here, even while the app is closed. The trip key the app left in the plate-push
  * cache unlocks it. Every push shows a notification (iPhone requires that), and the news is
  * kept so the app can finish the trip and play Trip Wrapped when it opens. */

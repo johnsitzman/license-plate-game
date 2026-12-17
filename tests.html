@@ -829,6 +829,15 @@
       eq(C.trackHoursToSend(A.track, C.trackDigest(B.track)), []);
       eq(C.mergeTrackPoints(A, B.track.slice(0, 10)), 0, 'nothing new twice');
     });
+    check('route digest never breaks on an out-of-order route (e.g. another phone’s clock ahead)', () => {
+      const t0 = Date.UTC(2026, 11, 5, 14);
+      const tr = [[t0 + 5 * 36e5, 33, -84], [t0, 33.1, -84], [t0 + 2 * 36e5, 33.2, -84]];
+      const d = C.trackDigest(tr);
+      ok(Array.isArray(d) && d[0] === Math.floor(t0 / 36e5) && d.length === 1 + 6 * 2, JSON.stringify(d && d.slice(0, 3)));
+      eq(C.trackDigest([]), null);
+      const sorted = C.trackDigest(tr.slice().sort((a, b) => a[0] - b[0]));
+      eq(d, sorted, 'same digest whatever the order');
+    });
     check('trip stats with a fill: distance by road, wait before leaving is a stop, top speed only from GPS', () => {
       const g = gapGame();
       const gap = C.findGaps(g)[0];

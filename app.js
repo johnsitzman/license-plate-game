@@ -15,7 +15,7 @@
    * 1. CORE
    * ===================================================================== */
 
-  const APP_VERSION = '2.1.0';
+  const APP_VERSION = '2.2.0';
   const SCHEMA_VERSION = 2;
   const STORAGE_KEY = 'plateSpotter.state';
   const MILESTONES = [10, 25, 50];
@@ -1205,8 +1205,10 @@
   /** [first hour, count, checksum, count, checksum, …] for the last week of the route. */
   function trackDigest(track) {
     if (!track.length) return null;
-    const last = hourOf(track[track.length - 1][0]);
-    const h0 = Math.max(hourOf(track[0][0]), last - 167);
+    let first = Infinity, last = -Infinity;
+    track.forEach((p) => { const h = hourOf(p[0]); if (h < first) first = h; if (h > last) last = h; });
+    if (!Number.isFinite(first) || !Number.isFinite(last)) return null;
+    const h0 = Math.max(first, last - 167);
     const cells = new Array((last - h0 + 1) * 2).fill(0);
     track.forEach((p) => {
       const h = hourOf(p[0]);
@@ -7502,14 +7504,35 @@
   /* ---------- Tabs: Plates, Map, Trips, More ---------- */
 
   /* ---------- Live trips: real-time sync between phones ----------
-   * Phones can't reach each other directly, so changes travel through ntfy.sh, a free
-   * public relay that needs no account. Every message is encrypted on the phone with a
-   * key that only exists in the share link (and QR code), so the relay sees scrambled
-   * data. The relay keeps messages for 12 hours, so a phone that was closed catches up
-   * when it opens; each phone also re-sends its whole trip now and then.
+   * Phones can't reach each other directly, so changes travel through the game's own sync
+   * server (a free Cloudflare Worker, see the plate-game-sync repository). Its address is in
+   * sync-config.json on the website. Every message is encrypted on the phone with a key that
+   * only exists in the share link (and QR code), so the server only sees scrambled data. It
+   * keeps messages for two weeks, so a phone that was closed catches up when it opens.
    * iPhone web apps can't run in the background, so a phone syncs while the app is open. */
   const Live = (function () {
-    const RELAY = (() => { try { return localStorage.getItem('plateSpotter.relay') || 'https://ntfy.sh'; } catch (e) { return 'https://ntfy.sh'; } })();
+    const SERVER_KEY = 'plateSpotter.server';
+    // plateSpotter.relay pins a server (used by the tests); otherwise sync-config.json names it.
+    const PINNED = (() => { try { return localStorage.getItem('plateSpotter.relay') || ''; } catch (e) { return ''; } })();
+    let SERVER = PINNED || (() => { try { return localStorage.getItem(SERVER_KEY) || ''; } catch (e) { return ''; } })();
+    let serverAt = 0;
+    /** Reads the sync server's address from the website (at most every few minutes). */
+    async function loadServer(force) {
+      if (PINNED || navigator.onLine === false || (!force && Date.now() - serverAt < 5 * 60000)) return;
+      serverAt = Date.now();
+      try {
+        const r = await fetch('sync-config.json?t=' + Date.now(), { cache: 'no-store' });
+        const j = r.ok ? await r.json() : null;
+        if (!j || typeof j.server !== 'string') return;
+        const next = j.server.trim().replace(/\/+$/, '');
+        if (next && !/^https:\/\/[A-Za-z0-9.-]+(:\d+)?$/.test(next)) return;
+        if (next === SERVER) return;
+        SERVER = next;
+        try { localStorage.setItem(SERVER_KEY, next); } catch (e) { /* ignore */ }
+        if (topic) { connect(); if (pending) queue(300); } else setStatus(status);
+        try { TripAlerts.soon(); } catch (e) { /* not ready */ }
+      } catch (e) { /* offline: keep what we had */ }
+    }
     const META_KEY = 'plateSpotter.live';
     let meta = {};
     try { meta = JSON.parse(localStorage.getItem(META_KEY) || '{}') || {}; } catch (e) { meta = {}; }
@@ -7519,8 +7542,12 @@
     const saveMeta = () => { clearTimeout(metaTimer); metaTimer = setTimeout(() => { try { localStorage.setItem(META_KEY, JSON.stringify(meta)); } catch (e) { /* ignore */ } }, 300); };
     saveMeta();
 
-    let es = null, topic = null, known = null, knownId = null;
+    let sock = null, topic = null, known = null, knownId = null;
     let status = 'off', retry = 0, retryTimer = null, pubTimer = null, sending = false, pending = false, lastRecv = 0;
+    let limitedUntil = 0, failures = 0;
+    function closeSock() { if (sock) { const s0 = sock; sock = null; try { s0.close(); } catch (e) { /* ignore */ } } }
+    /** Remembers why the last send didn't go through, for the Live Trip page. */
+    function sendFailed(code) { meta.err = { t: Date.now(), s: code }; saveMeta(); try { Sheet.refresh(); } catch (e) { /* ignore */ } }
     let news = [], newsTimer = null;
     const on = () => !!state.game.sync;
 
@@ -7546,44 +7573,49 @@
     }
     function stop() {
       clearTimeout(retryTimer); clearTimeout(pubTimer);
-      if (es) { es.close(); es = null; }
+      closeSock();
       topic = null; pending = false;
       setStatus('off');
     }
     function connect() {
       clearTimeout(retryTimer);
-      if (es) { es.close(); es = null; }
+      closeSock();
       if (!on() || !topic || document.visibilityState === 'hidden') return;
+      if (!SERVER) { setStatus('setup'); return; }
       if (navigator.onLine === false) { setStatus('offline'); return; }
       setStatus('connecting');
-      const since = meta.last[topic] || '12h';
-      let src;
-      try { src = new EventSource(RELAY + '/' + topic + '/sse?since=' + encodeURIComponent(since)); } catch (e) { setStatus('offline'); return; }
-      es = src;
-      src.onopen = () => {
-        if (es !== src) return;
+      let ws;
+      try { ws = new WebSocket(SERVER.replace(/^http/, 'ws') + '/t/' + topic + '/ws'); } catch (e) { setStatus('offline'); return; }
+      sock = ws;
+      ws.onopen = () => {
+        if (sock !== ws) return;
         retry = 0;
-        setStatus('live');
+        const since = Number(meta.last[topic]);
+        ws.send(JSON.stringify({ since: Number.isFinite(since) && since > 0 ? since : 0 }));
+        setStatus(Date.now() < limitedUntil ? 'limited' : 'live');
         // Say hello with the whole trip now and then, so a phone that opens later can catch up.
         if (pending || Date.now() - (meta.sent[topic] || 0) > 20 * 60000) queue(700);
       };
-      src.onmessage = (e) => { if (es === src) onRelay(e.data); };
-      src.onerror = () => {
-        if (es !== src) return;
-        src.close(); es = null;
+      ws.onmessage = (e) => { if (sock === ws && e.data !== 'pong') onRelay(e.data); };
+      ws.onerror = () => { /* onclose follows */ };
+      ws.onclose = () => {
+        if (sock !== ws) return;
+        sock = null;
         setStatus(navigator.onLine === false ? 'offline' : 'connecting');
         retry++;
         retryTimer = setTimeout(connect, Math.min(60000, 1500 * 2 ** Math.min(retry, 6)));
       };
     }
+    // Keeps the connection from being dropped as idle (the server answers without waking up).
+    setInterval(() => { if (sock && sock.readyState === 1) { try { sock.send('ping'); } catch (e) { /* ignore */ } } }, 25000);
     async function onRelay(data) {
       let j;
       try { j = JSON.parse(data); } catch (e) { return; }
-      if (!j || j.event !== 'message' || typeof j.message !== 'string') return;
+      if (!j || typeof j.b !== 'string') return;
       const t = topic;
-      if (!t || (j.topic && j.topic !== t) || !state.game.sync) return;
-      if (j.id) { meta.last[t] = j.id; saveMeta(); }
-      const msg = await LiveCrypto.open(state.game.sync.key, j.message);
+      if (!t || !state.game.sync) return;
+      if (Number.isFinite(j.id) && j.id > (Number(meta.last[t]) || 0)) { meta.last[t] = j.id; saveMeta(); }
+      const msg = await LiveCrypto.open(state.game.sync.key, j.b);
       if (!msg || msg.d === meta.dev || !state.game.sync || state.game.sync.topic !== t) return;
       lastRecv = Date.now();
       if (msg.k === 'tr') { takeTrack(msg); return; }
@@ -7631,7 +7663,7 @@
     }
     async function sendTrack() {
       trTimer = null;
-      if (!on() || !topic || navigator.onLine === false || status === 'limited') return;
+      if (!on() || !topic || !SERVER || navigator.onLine === false || status === 'limited') return;
       const t = topic, key = state.game.sync.key, now = Date.now();
       meta.trLog = (meta.trLog || []).filter((x) => now - x < 30 * 60000);
       const wm = meta.trSent[t] || 0;
@@ -7639,11 +7671,11 @@
       trHours.clear();
       for (let i = 0; i < pts.length; i += TRACK_CHUNK) {
         const chunk = pts.slice(i, i + TRACK_CHUNK);
-        // At most 8 route messages every half hour, to stay well inside the relay's daily limit.
-        if (meta.trLog.length >= 8) { chunk.concat(pts.slice(i + TRACK_CHUNK)).forEach((p) => trHours.add(hourOf(p[0]))); scheduleTrack([], 10 * 60000); break; }
+        // At most 40 route messages every half hour, to stay well inside the server's free daily limit.
+        if (meta.trLog.length >= 40) { chunk.concat(pts.slice(i + TRACK_CHUNK)).forEach((p) => trHours.add(hourOf(p[0]))); scheduleTrack([], 10 * 60000); break; }
         try {
           const body = await LiveCrypto.seal(key, { v: 1, k: 'tr', d: meta.dev, t: now, c: encodeTrackChunk(chunk) });
-          const res = await fetch(RELAY + '/' + t + '?firebase=no', { method: 'POST', body, keepalive: true });
+          const res = await fetch(SERVER + '/t/' + t, { method: 'POST', body, keepalive: true });
           if (res.status === 429) { limited(); break; }
           if (!res.ok) throw new Error('relay ' + res.status);
           meta.trLog.push(Date.now());
@@ -7661,7 +7693,9 @@
       if (Date.now() - (meta.sent[topic] || 0) > 30 * 60000 && !pending) queue(1000);
     }, 60000);
     function limited() {
-      if (status !== 'limited') toast({ text: 'Live sync is paused: the free relay’s daily limit was reached. It picks up again by itself.', duration: 7000 });
+      if (status !== 'limited') toast({ text: 'Live sync is paused for a few minutes: the sync server is busy. It picks up again by itself.', duration: 7000 });
+      limitedUntil = Date.now() + 5 * 60000;
+      sendFailed(429);
       setStatus('limited');
       queue(5 * 60000);
     }
@@ -7669,9 +7703,9 @@
     function syncNow() {
       if (!on() || !topic) return;
       delete meta.last[topic]; saveMeta();
+      limitedUntil = 0; failures = 0;
       if (status === 'limited') setStatus('connecting');
-      connect();
-      queue(0);
+      loadServer(true).finally(() => { connect(); queue(0); });
     }
     // Several messages can arrive at once (catching up); tell the player once.
     function announce(changes, who) {
@@ -7699,12 +7733,14 @@
     async function send() {
       if (!on() || !topic) return;
       if (sending) { queue(800); return; }
+      if (!SERVER) { setStatus('setup'); return; }
       if (navigator.onLine === false) { setStatus('offline'); return; }
       sending = true;
       const t = topic, key = state.game.sync.key;
       try {
         let msg = buildLiveMsg(state.game, meta.dev, state.settings.liveName || '', Date.now());
-        const dg = trackDigest(state.game.track);
+        let dg = null;
+        try { dg = trackDigest(state.game.track); } catch (e) { dg = null; }
         if (dg) msg.k2 = dg;
         let body = await LiveCrypto.seal(key, msg);
         if (body.length > 3900 && msg.k2) { msg.k2 = [msg.k2[0] + Math.max(0, (msg.k2.length - 1) / 2 - 48)].concat(msg.k2.slice(-96)); body = await LiveCrypto.seal(key, msg); }
@@ -7712,13 +7748,22 @@
         // The relay takes up to 4 KB per message; drop notes, then locations, if a trip ever gets that big.
         if (body.length > 3900) { for (const a in msg.p) msg.p[a] = msg.p[a].slice(0, 5); body = await LiveCrypto.seal(key, msg); }
         if (body.length > 3900) { for (const a in msg.p) msg.p[a] = msg.p[a].slice(0, 2); body = await LiveCrypto.seal(key, msg); }
-        const res = await fetch(RELAY + '/' + t + '?firebase=no', { method: 'POST', body, keepalive: true });
+        let res;
+        try { res = await fetch(SERVER + '/t/' + t, { method: 'POST', body, keepalive: true }); } catch (e) { res = { status: 0, ok: false }; }
         if (res.status === 429) { limited(); return; }
-        if (!res.ok) throw new Error('relay ' + res.status);
-        if (topic === t) { pending = false; meta.sent[t] = Date.now(); saveMeta(); if (status === 'limited') setStatus(es ? 'live' : 'connecting'); }
+        if (!res.ok) {
+          sendFailed(res.status);
+          failures++;
+          queue(Math.min(5 * 60000, 15000 * 2 ** Math.min(failures - 1, 5)));
+          return;
+        }
+        failures = 0;
+        if (meta.err) { delete meta.err; saveMeta(); }
+        if (topic === t) { pending = false; meta.sent[t] = Date.now(); saveMeta(); if (status === 'limited') { limitedUntil = 0; setStatus(sock ? 'live' : 'connecting'); } }
         try { Tabs.refresh(); Sheet.refresh(); } catch (e) { /* ignore */ }
       } catch (e) {
-        queue(15000);
+        failures++;
+        queue(Math.min(5 * 60000, 15000 * 2 ** Math.min(failures - 1, 5)));
       } finally {
         sending = false;
       }
@@ -7726,15 +7771,16 @@
 
     document.addEventListener('visibilitychange', () => {
       if (!topic) return;
-      if (document.visibilityState === 'visible') { connect(); if (pending) queue(300); }
-      else { if (es) { es.close(); es = null; } clearTimeout(retryTimer); if (pending) { clearTimeout(pubTimer); send(); } }
+      if (document.visibilityState === 'visible') { loadServer(); connect(); if (pending) queue(300); }
+      else { closeSock(); clearTimeout(retryTimer); if (pending) { clearTimeout(pubTimer); send(); } }
     });
     root.addEventListener('online', () => { if (topic) { connect(); if (pending) queue(300); } });
-    root.addEventListener('offline', () => { if (!topic) return; if (es) { es.close(); es = null; } clearTimeout(retryTimer); setStatus('offline'); });
+    root.addEventListener('offline', () => { if (!topic) return; closeSock(); clearTimeout(retryTimer); setStatus('offline'); });
 
     function info() {
       const peers = topic && meta.peers[topic] ? Object.values(meta.peers[topic]).filter((p) => Date.now() - p.t < 6 * 3600e3) : [];
-      return { on: on(), status, pending, lastRecv, lastSent: topic ? meta.sent[topic] || 0 : 0, peers };
+      const err = meta.err && Date.now() - meta.err.t < 30 * 60000 ? meta.err.s : null;
+      return { on: on(), status, pending, lastRecv, lastSent: topic ? meta.sent[topic] || 0 : 0, peers, err, server: !!SERVER };
     }
     function shortStatus() {
       const i = info();
@@ -7742,34 +7788,33 @@
       if (i.status === 'live') return i.pending ? 'Sending…' : 'On';
       if (i.status === 'connecting') return 'Connecting…';
       if (i.status === 'limited') return 'Paused';
+      if (i.status === 'setup') return 'Not set up';
       return 'Waiting for signal';
     }
     return {
       beforeSave, info, shortStatus, connect,
       /** Takes the current trip as already known (after a change that came from another phone). */
       adopt() { if (topic) remember(); },
-      boot() { if (on()) start(); },
+      boot() { loadServer(true); if (on()) start(); },
       /** Makes the current trip live (a new private channel) if it isn't yet. */
       ensureOn() { if (!state.game.sync) { state.game.sync = { topic: LiveCrypto.newTopic(), key: LiveCrypto.newKey() }; commit(); } },
       leave() { state.game.sync = null; commit(); },
       sendNow() { queue(0); },
       syncNow,
       device: () => meta.dev,
-      relay: RELAY,
+      server: () => SERVER,
     };
   })();
 
 
   /* ---------- Trip-end alerts ----------
    * When someone finishes a live trip, the other phones get one notification, even with the app
-   * closed. It uses web push through the same free relay as live trips (ntfy.sh): each phone signs
+   * closed. It uses web push through the game's own sync server (same as live trips): each phone signs
    * up for a private "-end" channel of its trip, and the phone that finishes posts one encrypted
    * message there. The service worker unlocks it with the trip key, shows the notification and
    * keeps the news, so the app can finish the trip and play Trip Wrapped the next time it opens. */
   const TripAlerts = (function () {
-    const RELAY = Live.relay;
-    // ntfy.sh's public web-push key (read fresh from the relay when possible).
-    const FALLBACK_KEY = 'BEMjM0sNxh41x0a6Lz3YaqkJ7AUhZefxsOQgw-at69i0fM1CybVBcj7-QQXf4N_tPCgFnOXdRbQ5jrSrr9Yg9Lc';
+    const SERVER = () => Live.server();
     const BOX = 'plate-push-v1', KEYS_URL = './__push/keys', INBOX_URL = './__push/inbox';
     const META_KEY = 'plateSpotter.alerts';
     let meta = {};
@@ -7797,19 +7842,27 @@
       allGames(state).forEach((g) => { if (g && g.sync && g.sync.topic) trips[endTopic(g.sync.topic)] = { k: g.sync.key, n: g.name || '' }; });
       await putJSON(KEYS_URL, { dev: Live.device(), total: TOTAL, trips });
     }
+    /** The sync server's notification key (kept, so sign-ups work with a weak signal too). */
     async function vapidKey() {
       try {
-        const r = await fetch(RELAY + '/v1/config', { cache: 'no-store' });
-        const j = await r.json();
-        if (j && typeof j.web_push_public_key === 'string' && j.web_push_public_key.length > 40) return j.web_push_public_key;
-      } catch (e) { /* use the built-in key */ }
-      return FALLBACK_KEY;
+        const r = await fetch(SERVER() + '/vapid', { cache: 'no-store' });
+        const j = r.ok ? await r.json() : null;
+        if (j && typeof j.key === 'string' && j.key.length > 40) { meta.vapid = j.key; meta.vapidFor = SERVER(); saveMeta(); return j.key; }
+      } catch (e) { /* use the kept one */ }
+      if (meta.vapid && meta.vapidFor === SERVER()) return meta.vapid;
+      throw new Error('no server key');
     }
+    const sameKey = (sub, key) => {
+      try {
+        const a = new Uint8Array(sub.options.applicationServerKey);
+        return a.length === key.length && a.every((x, i) => x === key[i]);
+      } catch (e) { return true; } // can't tell: keep it
+    };
 
     let syncing = false, again = false;
     /** Signs this phone up for the current live trip's end (or signs it off once there's nothing to wait for). */
     async function sync() {
-      if (!supported() || permission() !== 'granted') return;
+      if (!supported() || permission() !== 'granted' || !SERVER()) return;
       if (syncing) { again = true; return; }
       syncing = true;
       try {
@@ -7822,24 +7875,26 @@
         if (!want.length) {
           const j = sub ? sub.toJSON() : meta.endpoint && meta.auth ? { endpoint: meta.endpoint, keys: { auth: meta.auth } } : null;
           if (j && (meta.topics || []).length) {
-            const res = await fetch(RELAY + '/v1/webpush', { method: 'DELETE', body: JSON.stringify({ endpoint: j.endpoint, auth: j.keys.auth }) });
-            if (res.ok) { meta.topics = []; meta.at = Date.now(); saveMeta(); }
+            const res = await fetch(SERVER() + '/push', { method: 'DELETE', body: JSON.stringify({ endpoint: j.endpoint, topics: meta.topics }) });
+            if (res.ok || res.status === 400) { meta.topics = []; meta.at = Date.now(); saveMeta(); }
           }
           return;
         }
-        // Re-send every few days: the relay forgets sign-ups that haven't been renewed in about two months.
-        if (sub && same && meta.endpoint === sub.endpoint && Date.now() - (meta.at || 0) < 3 * 864e5) return;
+        // Re-send every few days: the server forgets sign-ups that haven't been renewed in three months.
+        if (sub && same && meta.endpoint === sub.endpoint && meta.server === SERVER() && Date.now() - (meta.at || 0) < 3 * 864e5) return;
+        const key = b64urlDecode(await vapidKey());
+        // A sign-up made for another server's key (the old relay) can't receive this server's notifications.
+        if (sub && !sameKey(sub, key)) { try { await sub.unsubscribe(); } catch (e) { /* ignore */ } sub = null; }
         if (!sub) {
-          const key = b64urlDecode(await vapidKey());
           try { sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key }); } catch (e) {
             const old = await reg.pushManager.getSubscription();
             if (old) { await old.unsubscribe(); sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: key }); } else throw e;
           }
         }
         const j = sub.toJSON();
-        const res = await fetch(RELAY + '/v1/webpush', { method: 'POST', body: JSON.stringify({ endpoint: j.endpoint, auth: j.keys.auth, p256dh: j.keys.p256dh, topics: want }) });
-        if (!res.ok) throw new Error('relay ' + res.status);
-        meta.topics = want; meta.endpoint = j.endpoint; meta.auth = j.keys.auth; meta.at = Date.now(); meta.err = ''; saveMeta();
+        const res = await fetch(SERVER() + '/push', { method: 'POST', body: JSON.stringify({ endpoint: j.endpoint, auth: j.keys.auth, p256dh: j.keys.p256dh, topics: want }) });
+        if (!res.ok) throw new Error('server ' + res.status);
+        meta.topics = want; meta.endpoint = j.endpoint; meta.auth = j.keys.auth; meta.server = SERVER(); meta.at = Date.now(); meta.err = ''; saveMeta();
       } catch (e) {
         meta.err = String((e && e.message) || e).slice(0, 80); saveMeta();
       } finally {
@@ -7861,13 +7916,13 @@
     async function flush() {
       for (const [topic, p] of Object.entries(meta.pend)) {
         if (Date.now() - p.at > 12 * 3600e3) { delete meta.pend[topic]; continue; }
-        if (navigator.onLine === false) return;
+        if (navigator.onLine === false || !SERVER()) return;
         // If the trip was resumed before this got out, don't send it.
         const g = allGames(state).find((x) => x && x.sync && x.sync.topic === topic);
         if (!g || !g.endedAt) { delete meta.pend[topic]; continue; }
         try {
           const body = await LiveCrypto.seal(p.key, p.msg);
-          const res = await fetch(RELAY + '/' + endTopic(topic) + '?firebase=no', { method: 'POST', body, keepalive: true });
+          const res = await fetch(SERVER() + '/t/' + endTopic(topic), { method: 'POST', body, keepalive: true });
           if (res.ok) delete meta.pend[topic];
         } catch (e) { /* try again when there's signal */ }
       }
@@ -7924,6 +7979,7 @@
       const p = permission();
       if (p === 'denied') return 'denied';
       if (p !== 'granted') return 'off';
+      if (!SERVER()) return 'setup';
       return meta.err && !(meta.topics || []).length ? 'error' : 'on';
     }
 
@@ -7941,7 +7997,7 @@
 
   function alertsGroup() {
     const st = TripAlerts.status();
-    const value = { on: 'On', off: 'Off', denied: 'Off in Settings', unsupported: 'Home Screen only', error: 'Not connected' }[st];
+    const value = { on: 'On', off: 'Off', denied: 'Off in Settings', unsupported: 'Home Screen only', error: 'Not connected', setup: 'Not set up' }[st];
     return '<div class="alerts-group">' + group(cell({ action: 'alerts', icon: 'flag', color: 'var(--pink)', label: 'Trip-End Alerts', value: st === 'off' ? 'Turn On' : value }), null,
       'When anyone finishes the trip, every phone gets a notification, even with the app closed, and plays the Trip Wrapped.') + '</div>';
   }
@@ -7954,10 +8010,12 @@
         return '<div class="page-pad">' +
           '<div class="live-hero">' + pal('wow') + '<h2>Play together, live</h2><p>Make this trip live, then share it. Plates found on any phone show up on everyone’s phone within a few seconds.</p></div>' +
           '<div class="btn-stack"><button type="button" class="btn primary" data-action="enable">' + ICON.live + 'Make Live and Share</button></div>' +
-          '<p class="group-footer">Changes are encrypted on your phone before they’re sent, using a key that’s only in your share link. They travel through ntfy.sh, a free relay, which can’t read them.</p>' +
+          '<p class="group-footer">Changes are encrypted on your phone before they’re sent, using a key that’s only in your share link. They travel through the game’s own sync server, which can’t read them.</p>' +
           '</div>';
       }
-      const label = { live: 'Connected', connecting: 'Connecting…', offline: 'Waiting for signal', limited: 'Paused by the relay (too many updates). Trying again soon.', off: 'Off' }[i.status] || '';
+      const label = { live: 'Connected', connecting: 'Connecting…', offline: 'Waiting for signal', limited: 'Paused: the sync server is busy. Trying again soon.', setup: 'Sync server not set up yet', off: 'Off' }[i.status] || '';
+      const why = { 0: 'no connection', 403: 'refused by the server', 404: 'server not found', 413: 'too big', 429: 'server busy' };
+      const errText = i.err != null ? (why[i.err] || (i.err >= 500 ? 'server error' : 'error ' + i.err)) : '';
       const when = (t) => (t ? ago(t, Date.now()) : 'not yet');
       const names = i.peers.map((p) => p.w).filter(Boolean);
       const others = i.peers.length;
@@ -7968,7 +8026,7 @@
         group(
           '<div class="cell static"><span class="cell-label">Other phones</span><span class="cell-value">' + (others ? others + (names.length ? ' · ' + esc(names.join(', ')) : '') : 'None yet') + '</span></div>' +
           '<div class="cell static"><span class="cell-label">Last update received</span><span class="cell-value">' + esc(when(i.lastRecv)) + '</span></div>' +
-          '<div class="cell static"><span class="cell-label">Last sent</span><span class="cell-value">' + esc(i.pending ? 'Waiting to send' : when(i.lastSent)) + '</span></div>') +
+          '<div class="cell static"><span class="cell-label">Last sent</span><span class="cell-value">' + esc(i.pending ? (errText ? 'Not sent yet: ' + errText : i.status === 'setup' ? 'Waiting for the sync server' : 'Sending…') : when(i.lastSent)) + '</span></div>') +
         '<h3 class="group-header">Your Name</h3>' +
         '<div class="cell-group pad"><input class="field" id="liveName" type="text" maxlength="30" placeholder="So others see “Ellie found Texas!”" autocapitalize="words" autocomplete="off" autocorrect="off" enterkeyhint="done" value="' + esc(state.settings.liveName || '') + '"></div>' +
         '<div class="btn-stack"><button type="button" class="btn primary" data-action="invite">' + ICON.qr + 'Invite Someone to This Trip</button>' +
@@ -8330,6 +8388,7 @@
   root.PlateApp = {
     getState: () => clone(state), resetFlow, Sheet, Scanner, MapView, SvgMap, GLMap, Offline, Loc, Live, Wrapped, TripAlerts, computeAwards, drawPostcard,
     finishTrip: () => finishFlow(),
+    openLive: () => Sheet.open(livePage),
     setState: (s) => { state = sanitizeState(s); commit(); },
   };
 })(typeof window !== 'undefined' ? window : globalThis);
